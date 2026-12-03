@@ -1,0 +1,1594 @@
+/* ============================================================================
+   FOUNDRY VTT MACRO — Weapon buttons -> attack roll -> damage button -> apply
+
+   1. Select your token (or have a character assigned to your user), or open
+      Combat master, which selects the token and names the actor for you.
+   2. A dialog lists the actor's weapons with To Hit / Damage.
+      Each row is a button: click a weapon (or focus it and press Enter) to attack.
+      With a target, rows are marked by range: green = no disadvantage, amber =
+      disadvantage (long range, or a hostile within 5 ft for ranged attacks),
+      dimmed red = out of reach / range.
+   3. Clicking a weapon rolls d20 + to-hit (the system's own attack formula, so
+      dice bonuses such as Bless count), compares to the targeted token's AC,
+      and posts a chat card.
+   4. On a hit (or crit) the card shows a "Roll Damage" button. Only an owner of
+      the attacker can use it, and only once per attack.
+   5. Clicking it rolls damage, posts it, and applies it to the target
+      (temp HP / resistances handled by the system on dnd5e 3.x and newer).
+   6. If the target is a creature the roller does not own — the usual case for
+      an NPC — the card keeps the numbers (in its flags) and shows an "Apply"
+      button. Only the active GM can use it: the macro marks the message
+      wpn-macro.applied first, applies exactly the rolled damage, and rolls the
+      mark back if that fails. Nothing is sent to the other clients before that
+      click.
+
+   Chat cards carry inline styles, so they look the same on every client,
+   including clients that never ran this macro.
+
+   Dice So Nice: rolls are animated explicitly with game.dice3d.showForRoll(),
+   using the same whisper/blind data as the chat message, and the card is posted
+   only after the dice land. When every roll was animated, the message is
+   flagged dice-so-nice.skip (honoured by Dice So Nice 6.1.0+; older versions
+   are handled by a hook on clients that ran this macro) so the module cannot
+   animate the same roll twice. If a call fails, the flag is omitted so the
+   module's own detection can take over.
+
+   D&D 5e (dnd5e 2.x, 3.x, 4.x / 5.x activities), Foundry v11 - v14.
+   Dice So Nice is optional.
+   ========================================================================== */
+
+if (game.system?.id !== "dnd5e") {
+  ui.notifications.warn("Weapon Attack macro is tuned for D&D 5e; numbers may be wrong in other systems.");
+}
+
+const CFG = {
+  onlyEquipped: false,         // true = list only equipped weapons
+  requireTarget: false,        // true = refuse to roll unless a token is targeted
+  autoApplyDamage: true,       // false = post the damage roll but do not apply it
+  diceSoNice: true,            // false = suppress the 3D dice animation
+  closeOnAttack: true,         // false = keep the weapon picker open for repeat attacks
+  showTargetAC: game.user.isGM // true = show the target's AC in the picker and on cards
+};
+
+/* ------------------------------ helpers ---------------------------------- */
+
+const esc = (v) => {
+  const s = String(v ?? "");
+  const f = foundry.utils?.escapeHTML;
+  return f
+    ? f(s)
+    : s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+};
+
+// Notification text is rendered as HTML (v13+ additionally cleans it), so
+// anything user-named that goes into a notification is escaped first.
+const errText = (err) => esc(err?.message ?? err);
+
+const signed = (n) => `${n >= 0 ? "+" : "-"}${Math.abs(n)}`;
+
+const titleCase = (s) =>
+  String(s ?? "").replace(/\b\w/g, (c) => c.toUpperCase());
+
+const FOUNDRY_GEN = Number(game.release?.generation ?? 11) || 11;
+const SYS_VERSION = String(game.system?.version ?? "0");
+// true when the installed system is at least `v`
+const sysAtLeast = (v) => !foundry.utils.isNewerVersion(v, SYS_VERSION);
+
+// v11 needs {async: true} to avoid the sync-evaluation deprecation; v12+ warns
+// if the option is passed at all.
+const evaluateRoll = (roll) =>
+  FOUNDRY_GEN < 12 ? roll.evaluate({ async: true }) : roll.evaluate();
+
+function uuidSync(uuid) {
+  if (!uuid) return null;
+  try {
+    return fromUuidSync(uuid) ?? null;
+  } catch (err) {
+    return null;
+  }
+}
+
+// Unlinked tokens share their id with the world actor, so documents are always
+// referenced by UUID: the token's for synthetic actors, the actor's otherwise.
+const actorRef = (actor) => (actor?.isToken ? actor.token?.uuid : actor?.uuid) ?? "";
+
+function resolveActor(uuid) {
+  const doc = uuidSync(uuid);
+  if (!doc) return null;
+  if (doc.documentName === "Token") return doc.actor ?? null;
+  if (doc.documentName === "Actor") return doc;
+  return null;
+}
+
+function messageFor(el) {
+  const id = el?.closest?.("[data-message-id]")?.dataset?.messageId;
+  return id ? game.messages.get(id) ?? null : null;
+}
+
+const firstOf = (set) => {
+  if (!set) return "";
+  if (typeof set === "string") return set;
+  for (const v of set) return v;
+  return "";
+};
+
+function propertyList(item) {
+  const p = item.system?.properties;
+  if (!p) return [];
+  if (typeof p[Symbol.iterator] === "function" && typeof p !== "string") return [...p];
+  return Object.keys(p).filter((k) => p[k]);
+}
+
+const hasProperty = (item, key) => propertyList(item).includes(key);
+
+// Physical properties (magical, silvered, adamantine) let damage bypass
+// resistances on dnd5e 3.x+.
+const physicalProperties = (item) =>
+  propertyList(item).filter((p) => CONFIG.DND5E?.itemProperties?.[p]?.isPhysical);
+
+// dnd5e 4.x+: weapons attack through an "attack" activity.
+function attackActivity(item) {
+  const acts = item.system?.activities;
+  if (!acts) return null;
+  try {
+    const byType = acts.getByType?.("attack");
+    if (byType?.length) return byType[0];
+    const all = typeof acts.values === "function" ? [...acts.values()] : Object.values(acts);
+    return all.find((a) => a?.type === "attack") ?? null;
+  } catch (err) {
+    return null;
+  }
+}
+
+function rollDataFor(item, activity) {
+  try {
+    return activity?.getRollData?.() ?? item.getRollData?.() ?? item.actor?.getRollData?.() ?? {};
+  } catch (err) {
+    return item.actor?.getRollData?.() ?? {};
+  }
+}
+
+function isRanged(item, activity) {
+  const t = activity?.attack?.type?.value;
+  if (t) return t === "ranged";
+  const sys = item.system ?? {};
+  if (sys.actionType) return sys.actionType === "rwak";
+  const wt = String(sys.type?.value ?? sys.weaponType ?? "");
+  return /R$/.test(wt);   // simpleR / martialR
+}
+
+const cleanParts = (parts) =>
+  (parts ?? []).map((p) => String(p ?? "").trim()).filter((p) => p && p !== "0" && p !== "+0");
+
+/* ------------------------------ to hit ----------------------------------- */
+
+// Last-resort recompute when the system offers no attack formula.
+function manualAttackParts(item, activity) {
+  const sys = item.system ?? {};
+  const actor = item.actor;
+  const abilities = actor?.system?.abilities ?? {};
+  const ranged = isRanged(item, activity);
+  // 4.x: activity.attack.bonus, 3.x: system.attack.bonus, 2.x: system.attackBonus
+  const bonus = activity?.attack?.bonus ?? sys.attack?.bonus ?? sys.attackBonus ?? "";
+  if (activity?.attack?.flat ?? sys.attack?.flat) return cleanParts([bonus]);
+
+  let ability = activity?.attack?.ability || sys.ability || "";
+  if (!abilities[ability]) {
+    // Empty ability means "auto": finesse takes the better of STR/DEX, ranged uses DEX.
+    const str = abilities.str?.mod ?? 0;
+    const dex = abilities.dex?.mod ?? 0;
+    ability = ranged ? "dex" : (hasProperty(item, "fin") && dex > str ? "dex" : "str");
+  }
+  const prof = Number(actor?.system?.attributes?.prof ?? 0) || 0;
+  const profMult = sys.proficient == null ? 1 : (Number(sys.proficient) || 0);
+  const magic = sys.magicAvailable ? (Number(sys.magicalBonus ?? 0) || 0) : 0;
+  return cleanParts([
+    abilities[ability]?.mod ?? 0,
+    Math.floor(prof * profMult),
+    magic,
+    bonus,
+    actor?.system?.bonuses?.[ranged ? "rwak" : "mwak"]?.attack ?? ""
+  ]);
+}
+
+// Returns the bonus terms (without the d20) plus the roll data they need.
+function attackParts(item) {
+  const activity = attackActivity(item);
+  const data = rollDataFor(item, activity);
+
+  try {
+    const r = activity?.getAttackData?.();          // dnd5e 4.x+
+    if (Array.isArray(r?.parts)) return { parts: cleanParts(r.parts), data: r.data ?? data };
+  } catch (err) {
+    console.warn("wpn-macro | activity.getAttackData failed:", err);
+  }
+
+  if (!activity) {
+    try {
+      const r = item.getAttackToHit?.();            // dnd5e 2.x / 3.x
+      if (Array.isArray(r?.parts)) return { parts: cleanParts(r.parts), data: r.rollData ?? data };
+    } catch (err) {
+      console.warn("wpn-macro | item.getAttackToHit failed:", err);
+    }
+  }
+
+  // System label, e.g. "+ 5 + 1d4"
+  const label = activity?.labels?.toHit ?? item.labels?.toHit;
+  if (typeof label === "string" && label.trim()) {
+    const f = label.trim().replace(/\u2212/g, "-").replace(/^\+\s*/, "");
+    if (f && Roll.validate(`1d20 + ${f}`)) return { parts: [f], data };
+  }
+
+  return { parts: manualAttackParts(item, activity), data };
+}
+
+function toHitText(item) {
+  const activity = attackActivity(item);
+  const label = activity?.labels?.toHit ?? item.labels?.toHit;
+  if (typeof label === "string" && label.trim()) return label.trim();
+  const { parts, data } = attackParts(item);
+  const f = Roll.replaceFormulaData(parts.join(" + "), data, { missing: "0", warn: false }).trim();
+  if (!f) return "+0";
+  try {
+    if (/^[\d\s+\-*/().]+$/.test(f)) return signed(Math.round(Roll.safeEval(f)));
+  } catch (err) { /* fall through to the raw formula */ }
+  return `+ ${f}`;
+}
+
+function critThreshold(item) {
+  const activity = attackActivity(item);
+  const values = [20];
+  // System getters (activity on 4.x+, item data on 3.x) already fold in item
+  // and actor thresholds; the raw fields cover 2.x.
+  const candidates = [
+    activity?.criticalThreshold,
+    item.system?.criticalThreshold,
+    activity?.attack?.critical?.threshold,
+    item.system?.critical?.threshold,
+    item.actor?.flags?.dnd5e?.weaponCriticalThreshold
+  ];
+  for (const c of candidates) {
+    const n = Number(c);
+    if (c != null && Number.isFinite(n) && n > 0) values.push(n);
+  }
+  return Math.min(...values);
+}
+
+/* ------------------------------ damage ----------------------------------- */
+
+function damageTypeKey(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s) return "";
+  const types = CONFIG.DND5E?.damageTypes ?? {};
+  if (s in types) return s;
+  const lower = s.toLowerCase();
+  if (lower in types) return lower;
+  // Labels are localized ("Slashing", "Tranchant"); map them back to the key.
+  for (const [key, entry] of Object.entries(types)) {
+    const label = typeof entry === "string" ? entry : entry?.label;
+    if (label && game.i18n.localize(label).toLowerCase() === lower) return key;
+  }
+  return lower;
+}
+
+function damageTypeLabel(key) {
+  const entry = CONFIG.DND5E?.damageTypes?.[key];
+  const label = typeof entry === "string" ? entry : entry?.label;
+  return label ? game.i18n.localize(label) : titleCase(key);
+}
+
+function resolveFormula(formula, data) {
+  const f = String(formula ?? "").trim();
+  if (!f) return "";
+  const resolved = Roll.replaceFormulaData(f, data, { missing: "0", warn: false }).trim();
+  return resolved && Roll.validate(resolved) ? resolved : "";
+}
+
+// dnd5e 4.x+: let the activity build its own damage rolls. getDamageConfig()
+// adds the base weapon damage (with @mod and the magical bonus) and the actor's
+// global damage bonus to the first part.
+function activityDamage(item, activity) {
+  if (typeof activity?.getDamageConfig !== "function") return null;
+  let config;
+  try {
+    config = activity.getDamageConfig({});
+  } catch (err) {
+    console.warn("wpn-macro | activity.getDamageConfig failed:", err);
+    return null;
+  }
+  const parts = [];
+  for (const roll of config?.rolls ?? []) {
+    const resolved = resolveFormula(cleanParts(roll?.parts).join(" + "), roll?.data ?? {});
+    if (!resolved) continue;
+    const opts = roll.options ?? {};
+    parts.push({
+      formula: resolved,
+      type: damageTypeKey(opts.type ?? firstOf(opts.types)),
+      properties: Array.isArray(opts.properties) ? opts.properties.map(String) : physicalProperties(item)
+    });
+  }
+  const critRaw = config?.critical?.bonusDamage ?? activity.damage?.critical?.bonus ?? "";
+  return { parts, critBonus: resolveFormula(critRaw, rollDataFor(item, activity)) };
+}
+
+// Returns { parts: [{formula, type, properties}], critBonus } with @data resolved.
+function damageParts(item) {
+  const sys = item.system ?? {};
+  const activity = attackActivity(item);
+
+  const viaActivity = activity ? activityDamage(item, activity) : null;
+  if (viaActivity?.parts.length) return viaActivity;
+
+  const rollData = rollDataFor(item, activity);
+  const ranged = isRanged(item, activity);
+  const properties = physicalProperties(item);
+
+  // dnd5e 2.x / 3.x: [[formula, type], ...]
+  const raw = [];
+  if (Array.isArray(sys.damage?.parts)) {
+    for (const p of sys.damage.parts) {
+      if (Array.isArray(p) && String(p[0] ?? "").trim()) raw.push({ formula: p[0], type: p[1] });
+    }
+  }
+
+  // Same extras the system adds to the first part (dnd5e 3.1+ magicalBonus).
+  const magic = sys.magicAvailable ? (Number(sys.magicalBonus ?? 0) || 0) : 0;
+  const actorBonus = item.actor?.system?.bonuses?.[ranged ? "rwak" : "mwak"]?.damage ?? "";
+
+  const out = [];
+  raw.forEach((p, i) => {
+    const extra = i === 0 ? [magic, actorBonus] : [];
+    const resolved = resolveFormula(cleanParts([p.formula, ...extra]).join(" + "), rollData);
+    if (resolved) out.push({ formula: resolved, type: damageTypeKey(p.type), properties });
+  });
+
+  if (!out.length) {
+    const label = item.labels?.damage;
+    const resolved = typeof label === "string" ? resolveFormula(label, rollData) : "";
+    const typeRaw = String(item.labels?.damageTypes ?? item.labels?.damageType ?? "").split(",")[0];
+    if (resolved) out.push({ formula: resolved, type: damageTypeKey(typeRaw), properties });
+  }
+
+  return { parts: out, critBonus: resolveFormula(sys.critical?.damage ?? "", rollData) };
+}
+
+function damageText(item, parts) {
+  const list = parts ?? damageParts(item).parts;
+  if (list.length) return list.map((p) => p.formula).join(" + ");
+  const label = item.labels?.damage;
+  return typeof label === "string" && label.trim() ? label.trim() : "—";
+}
+
+// "1d8 + 3" -> "2d8 + 3" (criticals double dice, not flat modifiers).
+// Dice with modifiers ("2d6kh1") are rolled twice instead of having their count
+// doubled, which would change what the modifier keeps or drops.
+const doubleDice = (formula) =>
+  formula.replace(
+    /(^|[^\w.@])(\d*)d(\d+)((?:[a-z]+[<>=]*\d*)*)/gi,
+    (_, pre, count, faces, mods) => {
+      const n = count === "" ? 1 : Number(count);
+      if (mods) return `${pre}(${n}d${faces}${mods} + ${n}d${faces}${mods})`;
+      return `${pre}${n * 2}d${faces}`;
+    }
+  );
+
+/* ------------------------------ chat ------------------------------------- */
+
+function chatData(base) {
+  const mode = game.settings.get("core", "rollMode");
+  return ChatMessage.applyRollMode ? ChatMessage.applyRollMode(base, mode) : base;
+}
+
+// v11 only treats messages as rolls (roll-mode privacy, Dice So Nice detection)
+// when they carry the ROLL type; v12+ infers it from `rolls`.
+function messageData(base) {
+  const data = chatData(base);
+  const ROLL = CONST.CHAT_MESSAGE_TYPES?.ROLL;
+  if (FOUNDRY_GEN < 12 && data.rolls?.length && ROLL !== undefined) data.type = ROLL;
+  return data;
+}
+
+const weaponIcon = (item) => item?.img || "icons/svg/sword.svg";
+
+function speakerFor(actor) {
+  return ChatMessage.getSpeaker({ actor, token: actor?.token ?? undefined });
+}
+
+// Health as a bar with no numbers, so chat never reveals a creature's hit
+// points. The fill snaps to 10% steps (any damage short of 0 keeps a sliver),
+// so the exact value cannot be read off the bar's width either.
+function hpBar(actor) {
+  const hp = actor?.system?.attributes?.hp;
+  const value = Number(hp?.value);
+  const max = Number(hp?.effectiveMax ?? hp?.max);
+  if (!Number.isFinite(value) || !Number.isFinite(max) || max <= 0) return "";
+
+  const ratio = Math.max(0, Math.min(1, value / max));
+  const pct = ratio <= 0 ? 0 : Math.max(10, Math.ceil(ratio * 10) * 10);
+  const color = pct <= 0 ? "#6b6b6b" : pct <= 25 ? COLORS.miss : pct <= 50 ? COLORS.crit : COLORS.hit;
+  const state = pct <= 0 ? "Down" : pct <= 25 ? "Badly hurt" : pct <= 50 ? "Bloodied" : "Healthy";
+
+  return `
+      <div class="wpn-hpbar" style="${ST.hpTrack}" role="img" aria-label="Health: ${state}" title="Health: ${state}">
+        <span style="${ST.hpFill(pct, color)}"></span>
+      </div>`;
+}
+
+const LEGACY_CARD = "This card was made by an older version of the weapon macro. Re-roll the attack from the macro.";
+
+/* ------------------------- inline card styling --------------------------- */
+// Every element carries its own style attribute so the card renders the same
+// on clients that never ran this macro. Only hover/active/disabled effects,
+// which cannot be written inline, live in a head stylesheet (cardHoverStyle).
+
+const COLORS = { accent: "#7a5c2e", hit: "#1a7f37", miss: "#b42318", crit: "#94660d" };
+const css = (o) => Object.entries(o).map(([k, v]) => `${k}: ${v}`).join("; ");
+const accentFor = (state) => ({ "wpn-hit": COLORS.hit, "wpn-miss": COLORS.miss, "wpn-crit": COLORS.crit })[state] ?? COLORS.accent;
+
+const ST = {
+  card: (accent) => css({
+    position: "relative", padding: "8px 10px 9px 10px",
+    border: "1px solid rgba(0, 0, 0, .14)", "border-left": `4px solid ${accent}`,
+    "border-radius": "6px", background: "rgba(255, 255, 255, .28)", "line-height": "1.35"
+  }),
+  head: css({ display: "flex", "align-items": "center", gap: "8px" }),
+  icon: css({
+    width: "30px", height: "30px", flex: "0 0 30px", "object-fit": "cover", margin: "0",
+    border: "1px solid rgba(0, 0, 0, .18)", "border-radius": "4px", background: "rgba(0, 0, 0, .05)"
+  }),
+  title: css({ display: "flex", "flex-direction": "column", flex: "1 1 auto", "min-width": "0" }),
+  name: css({ "font-size": "1.02em", overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap" }),
+  sub: css({ "font-size": ".82em", "line-height": "1.2", opacity: ".72" }),
+  pill: (accent, filled) => css({
+    flex: "0 0 auto", padding: "1px 8px", "border-radius": "999px",
+    "font-size": ".72em", "font-weight": "700", "letter-spacing": ".05em", "text-transform": "uppercase",
+    background: filled ? accent : "rgba(0, 0, 0, .07)", color: filled ? "#fff" : accent
+  }),
+  attack: css({ display: "flex", "align-items": "baseline", gap: "10px", "margin-top": "6px" }),
+  total: (accent) => css({ "font-size": "1.75em", "font-weight": "700", "line-height": "1", color: accent }),
+  breakdown: css({
+    display: "flex", "flex-wrap": "wrap", "align-items": "baseline", gap: "6px",
+    "font-size": ".85em", opacity: ".8", "font-variant-numeric": "tabular-nums"
+  }),
+  nowrap: css({ "white-space": "nowrap" }),
+  die: css({ "white-space": "nowrap", padding: "0 5px", "border-radius": "3px", background: "rgba(0, 0, 0, .07)" }),
+  damageTotal: (accent) => css({
+    "margin-top": "6px", "font-size": "1.75em", "font-weight": "700", "line-height": "1",
+    color: accent, "font-variant-numeric": "tabular-nums"
+  }),
+  parts: css({ display: "flex", "flex-wrap": "wrap", gap: "4px", "margin-top": "5px" }),
+  part: css({
+    padding: "1px 6px", "border-radius": "3px", background: "rgba(0, 0, 0, .06)",
+    "font-size": ".82em", "font-variant-numeric": "tabular-nums"
+  }),
+  partType: css({ opacity: ".65" }),
+  partFormula: css({ opacity: ".5", "font-size": ".9em" }),
+  status: (kind) => css({
+    display: "flex", "align-items": "flex-start", gap: "5px", "margin-top": "7px", "font-size": ".88em",
+    ...(kind === "ok" ? { color: COLORS.hit, opacity: "1" }
+      : kind === "bad" ? { color: COLORS.miss, opacity: "1" }
+        : { opacity: ".72" })
+  }),
+  statusIcon: css({ "margin-top": ".18em" }),
+  hpTrack: css({
+    display: "block", height: "7px", margin: "5px 0 0 0", overflow: "hidden",
+    "border-radius": "999px", background: "rgba(0, 0, 0, .14)"
+  }),
+  hpFill: (pct, color) => css({
+    display: "block", height: "100%", width: `${pct}%`,
+    "border-radius": "999px", background: color
+  }),
+  button: css({
+    display: "flex", "align-items": "center", "justify-content": "center", gap: "6px",
+    width: "100%", height: "auto", "min-height": "0", "margin-top": "8px", padding: "6px 8px",
+    font: "inherit", "font-weight": "600", "line-height": "1.2", color: "inherit", cursor: "pointer",
+    border: "1px solid rgba(122, 92, 46, .55)", "border-radius": "4px", background: "rgba(243, 230, 200, .55)"
+  })
+};
+
+// kind: "ok" | "bad" | "muted"; extraClass marks blocks the macro edits later.
+const statusBlock = (kind, icon, html, extraClass = "") => `
+      <div class="wpn-status wpn-status-${kind}${extraClass ? ` ${extraClass}` : ""}" style="${ST.status(kind)}">
+        <i class="fa-solid ${icon}" style="${ST.statusIcon}" aria-hidden="true"></i>
+        <span>${html}</span>
+      </div>`;
+
+const cardHead = (weapon, subtitleHtml, pillHtml = "") => `
+      <div class="wpn-card-head" style="${ST.head}">
+        <img class="wpn-card-icon" style="${ST.icon}" src="${esc(weaponIcon(weapon))}" alt="" />
+        <div class="wpn-card-title" style="${ST.title}">
+          <strong style="${ST.name}" title="${esc(weapon.name)}">${esc(weapon.name)}</strong>
+          <span class="wpn-sub" style="${ST.sub}">${subtitleHtml}</span>
+        </div>
+        ${pillHtml}
+      </div>`;
+
+const cardHoverStyle = `
+  .wpn-card button.wpn-dmg-btn:hover { background: rgba(233, 216, 172, .85) !important; }
+  .wpn-card button.wpn-dmg-btn:active { transform: translateY(1px); }
+  .wpn-card button.wpn-dmg-btn:disabled { opacity: .65; cursor: default !important; transform: none; }
+`;
+
+// Edit stored card HTML through an inert <template> instead of regexes, so the
+// edit survives attribute reordering by the server's HTML cleaning.
+function editContent(content, fn) {
+  const tpl = document.createElement("template");
+  tpl.innerHTML = String(content ?? "");
+  fn(tpl.content);
+  return tpl.innerHTML;
+}
+
+function htmlFragment(html) {
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html.trim();
+  return tpl.content;
+}
+
+function ensureStyle(id, cssText) {
+  let el = document.getElementById(id);
+  if (!el) {
+    el = document.createElement("style");
+    el.id = id;
+    document.head.appendChild(el);
+  }
+  if (el.textContent !== cssText) el.textContent = cssText;
+}
+
+// --- Dice So Nice ---------------------------------------------------------
+// Rolls are animated explicitly with showForRoll() and the message is posted
+// after the dice land, so results never appear before the animation. Because we
+// animate ourselves, the message is flagged to stop Dice So Nice from playing
+// the same roll a second time through its chat-message detection.
+// The `dice-so-nice.skip` message flag exists since Dice So Nice 6.1.0.
+
+function dsnReady() {
+  const d3d = CFG.diceSoNice ? game.dice3d : null;
+  return typeof d3d?.showForRoll === "function" ? d3d : null;
+}
+
+function flagsFor(extra, animated) {
+  // If we already played the dice ourselves, or the animation is switched off,
+  // stop Dice So Nice's own message detection from animating the roll again.
+  // If any call failed (animated === false), leave the flag off so the module
+  // still gets a chance to pick the rolls up from the message.
+  const dsnPresent = typeof game.dice3d?.showForRoll === "function";
+  const suppress = dsnPresent && (animated || !CFG.diceSoNice);
+  return suppress ? { ...extra, "dice-so-nice": { skip: true } } : extra;
+}
+
+// Dice So Nice before 6.1.0 ignores the skip flag. On this client, cancel its
+// message animation for our flagged messages through its interception hook
+// (diceSoNiceMessagePreProcess from 6.0.0, diceSoNiceMessageProcessed before).
+function installDsnSkipFallback() {
+  const mod = game.modules?.get?.("dice-so-nice");
+  if (!mod?.active || game.__wpnDsnSkipHook) return;
+  const version = String(mod.version ?? "0");
+  if (!foundry.utils.isNewerVersion("6.1.0", version)) return;
+  game.__wpnDsnSkipHook = true;
+  const hook = foundry.utils.isNewerVersion("6.0.0", version)
+    ? "diceSoNiceMessageProcessed"
+    : "diceSoNiceMessagePreProcess";
+  Hooks.on(hook, (messageId, interception) => {
+    const flags = game.messages.get(messageId)?.flags;
+    if (interception && flags?.["wpn-macro"] && flags?.["dice-so-nice"]?.skip) {
+      interception.willTrigger3DRoll = false;
+    }
+  });
+}
+
+async function animateRoll(roll, mode, speaker) {
+  const d3d = dsnReady();
+  if (!d3d || !roll?.dice?.length) return false;
+  try {
+    // (roll, user, synchronize, whisper, blind, messageId, speaker)
+    // messageId is null: the chat card is created after the dice have landed.
+    const shown = await d3d.showForRoll(
+      roll,
+      game.user,
+      true,
+      mode?.whisper ?? [],
+      mode?.blind ?? false,
+      null,
+      speaker
+    );
+    return shown !== false;
+  } catch (err) {
+    console.warn("wpn-macro | Dice So Nice animation failed:", err);
+    return false;
+  }
+}
+
+// True only when every roll that has dice was animated (and at least one was).
+async function animateAll(rolls, mode, speaker) {
+  let shownAny = false;
+  let failed = false;
+  for (const roll of rolls) {
+    if (!roll?.dice?.length) continue;
+    if (await animateRoll(roll, mode, speaker)) shownAny = true;
+    else failed = true;
+  }
+  return shownAny && !failed;
+}
+
+/* --------------------------- attack roll --------------------------------- */
+
+function targetInfo() {
+  const token = [...(game.user.targets ?? [])][0] ?? null;
+  const actor = token?.actor ?? null;
+  const ac = Number(actor?.system?.attributes?.ac?.value ?? NaN);
+  return { token, actor, ac, hasAC: Number.isFinite(ac), uuid: token?.document?.uuid ?? "" };
+}
+
+/* ------------------------------ range ------------------------------------ */
+// The picker marks each weapon against the current target:
+//   ok      reach (melee) or normal range (ranged / thrown), no disadvantage
+//   disadv  long range, or a ranged attack with a hostile creature within 5 ft
+//   out     beyond reach and long range
+// Everything is compared in feet; scene and weapon units are converted.
+
+const UNIT_FEET = {
+  ft: 1, feet: 1, foot: 1,
+  m: 10 / 3, meter: 10 / 3, meters: 10 / 3, metre: 10 / 3, metres: 10 / 3,
+  mi: 5280, mile: 5280, miles: 5280,
+  km: 10000 / 3
+};
+
+function feetPer(units) {
+  const key = String(units ?? "").trim().toLowerCase().replace(/\.$/, "");
+  return UNIT_FEET[key] ?? null;
+}
+
+const sceneUnits = () => canvas?.scene?.grid?.units || canvas?.scene?.gridUnits || "ft";
+
+// Statuses that stop a creature from imposing disadvantage on ranged attacks.
+const INCAPACITATED = ["incapacitated", "unconscious", "paralyzed", "petrified", "stunned", "dead", "defeated"];
+
+function isIncapacitated(actor) {
+  const statuses = actor?.statuses;
+  if (statuses && INCAPACITATED.some((s) => statuses.has?.(s))) return true;
+  const hp = Number(actor?.system?.attributes?.hp?.value);
+  return Number.isFinite(hp) && hp <= 0;
+}
+
+// Returns { melee, normal, long } in feet; null fields do not apply. null when
+// the weapon's range cannot be read.
+function weaponRange(item) {
+  const activity = attackActivity(item);
+  const sys = item.system ?? {};
+  // dnd5e 4.x+: an activity may override the item's range.
+  const r = activity?.range?.override ? activity.range : (sys.range ?? {});
+  const factor = feetPer(r.units || sys.range?.units || "ft");
+  const num = (v) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+  const toFeet = (v) => (v != null && factor ? v * factor : null);
+
+  const value = toFeet(num(r.value));
+  const long = toFeet(num(r.long));
+
+  if (isRanged(item, activity)) {
+    if (!value) return null;
+    return { melee: null, normal: value, long: Math.max(value, long ?? value) };
+  }
+
+  // Melee: 4.x stores reach in range.reach; 2.x/3.x keep it in range.value
+  // unless the weapon is thrown, where range.value is the throw range.
+  const thrown = hasProperty(item, "thr");
+  const defaultReach = hasProperty(item, "rch") ? 10 : 5;
+  let reach = toFeet(num(r.reach));
+  if (!reach) reach = !thrown && value ? Math.max(value, defaultReach) : defaultReach;
+
+  return {
+    melee: reach,
+    normal: thrown && value ? value : null,
+    long: thrown && value ? Math.max(value, long ?? value) : null
+  };
+}
+
+// The token this actor attacks from: Combat master's token, a selected token,
+// or the actor's own token on this scene.
+function attackerToken(actor) {
+  const hint = game.__combatMasterActor;
+  if (hint && Date.now() - (hint.at ?? 0) < 5000) {
+    const token = uuidSync(hint.tokenUuid)?.object ?? null;
+    if (token?.actor === actor) return token;
+  }
+  const controlled = canvas?.tokens?.controlled?.find((t) => t.actor === actor);
+  if (controlled) return controlled;
+  if (actor?.isToken) return actor.token?.object ?? null;
+  return actor?.getActiveTokens?.()?.[0] ?? null;
+}
+
+// Grid-cell centres a token covers, so large creatures measure from their
+// nearest square, as 5e does.
+function tokenCells(token) {
+  const doc = token.document ?? token;
+  const size = canvas.dimensions?.size || canvas.grid?.size || 100;
+  const w = Math.max(Number(doc.width) || 1, 0.1);
+  const h = Math.max(Number(doc.height) || 1, 0.1);
+  const nx = Math.max(1, Math.ceil(w));
+  const ny = Math.max(1, Math.ceil(h));
+  const cells = [];
+  for (let i = 0; i < nx; i++) {
+    for (let j = 0; j < ny; j++) {
+      cells.push({
+        x: doc.x + ((i + 0.5) * w * size) / nx,
+        y: doc.y + ((j + 0.5) * h * size) / ny
+      });
+    }
+  }
+  return cells;
+}
+
+// Foundry v12+ uses grid.measurePath(); v11 uses grid.measureDistance().
+function measureBetween(from, to) {
+  const grid = canvas?.grid;
+  if (typeof grid?.measurePath === "function") {
+    return Number(grid.measurePath([from, to])?.distance);
+  }
+  if (typeof grid?.measureDistance === "function") {
+    return Number(grid.measureDistance(from, to, { gridSpaces: true }));
+  }
+  const size = canvas.dimensions?.size || 1;
+  const unit = canvas.dimensions?.distance || 5;
+  return (Math.hypot(to.x - from.x, to.y - from.y) / size) * unit;
+}
+
+// Distance in scene units between the closest squares of two tokens. Height
+// difference counts like a diagonal (5e's default 5-5-5 rule).
+function tokenDistance(a, b) {
+  let best = Infinity;
+  const cellsB = tokenCells(b);
+  for (const p of tokenCells(a)) {
+    for (const q of cellsB) {
+      const d = measureBetween(p, q);
+      if (Number.isFinite(d) && d < best) best = d;
+    }
+  }
+  const dz = Math.abs((Number(a.document?.elevation) || 0) - (Number(b.document?.elevation) || 0));
+  return Math.max(best, dz);
+}
+
+// A ranged attack has disadvantage while a hostile creature that is not
+// incapacitated is within 5 ft. Only tokens this user can see are counted, so
+// the picker never reveals hidden creatures.
+function hostileWithin(from, target, limit) {
+  const D = CONST.TOKEN_DISPOSITIONS ?? { FRIENDLY: 1, NEUTRAL: 0, HOSTILE: -1 };
+  const mine = from.document?.disposition;
+  const opposed = (t) => {
+    const d = t.document?.disposition;
+    if (mine === D.FRIENDLY) return d === D.HOSTILE;
+    if (mine === D.HOSTILE) return d === D.FRIENDLY;
+    return false;
+  };
+
+  for (const t of canvas.tokens?.placeables ?? []) {
+    if (t === from || !t.actor) continue;
+    if (t !== target && (!opposed(t) || !t.visible)) continue;
+    if (isIncapacitated(t.actor)) continue;
+    if (tokenDistance(from, t) <= limit + 0.01) return true;
+  }
+  return false;
+}
+
+// null when there is no target, no attacker token, or they are on different
+// scenes; the picker then shows no range marks.
+function rangeContext(actor, targetToken) {
+  if (!canvas?.ready || !targetToken) return null;
+  const from = attackerToken(actor);
+  if (!from || from === targetToken) return null;
+  if (from.document?.parent !== targetToken.document?.parent) return null;
+
+  const units = sceneUnits();
+  const sceneFeet = feetPer(units);
+  if (!sceneFeet) return null;
+
+  const distance = tokenDistance(from, targetToken);
+  if (!Number.isFinite(distance)) return null;
+
+  return {
+    distance,
+    units,
+    sceneFeet,
+    feet: distance * sceneFeet,
+    hostileAdjacent: hostileWithin(from, targetToken, 5 / sceneFeet)
+  };
+}
+
+function rangeVerdict(range, ctx) {
+  if (!range || !ctx) return null;
+  const within = (limit) => limit != null && ctx.feet <= limit + 0.01;
+
+  if (within(range.melee)) return { state: "ok", text: "In reach" };
+  if (range.normal != null) {
+    if (within(range.normal)) {
+      return ctx.hostileAdjacent
+        ? { state: "disadv", text: "Disadvantage · hostile within 5 ft" }
+        : { state: "ok", text: "In range" };
+    }
+    if (within(range.long)) return { state: "disadv", text: "Disadvantage · long range" };
+  }
+  return { state: "out", text: "Out of range" };
+}
+
+function rangeText(range, ctx) {
+  if (!range || !ctx) return "";
+  const fmt = (ft) => `${Math.round((ft / ctx.sceneFeet) * 10) / 10}`;
+  const parts = [];
+  if (range.melee != null) parts.push(`reach ${fmt(range.melee)}`);
+  if (range.normal != null) parts.push(`range ${fmt(range.normal)}/${fmt(range.long)}`);
+  return `${parts.join(", ")} ${ctx.units}`;
+}
+
+async function buildAttackRoll(weapon) {
+  const { parts, data } = attackParts(weapon);
+  try {
+    return await evaluateRoll(new Roll(["1d20", ...parts].join(" + "), data));
+  } catch (err) {
+    console.warn("wpn-macro | system attack formula failed, recomputing:", err);
+    const manual = manualAttackParts(weapon, attackActivity(weapon));
+    return evaluateRoll(new Roll(["1d20", ...manual].join(" + "), data));
+  }
+}
+
+async function rollAttack(actor, weapon) {
+  const { token: targetToken, ac, hasAC, uuid: targetUuid } = targetInfo();
+  if (CFG.requireTarget && !targetToken) {
+    return ui.notifications.warn("Target a token before attacking.");
+  }
+
+  const roll = await buildAttackRoll(weapon);
+  const die = roll.dice?.[0];
+  const d20 = die?.results?.find((r) => r.active !== false)?.result ?? die?.total ?? 0;
+  const total = roll.total;
+  const bonus = total - d20;
+  const threshold = critThreshold(weapon);
+
+  const crit = d20 >= threshold;
+  const fumble = d20 === 1;
+  const hit = crit || (!fumble && (!hasAC || total >= ac));
+
+  const verdict = crit
+    ? "Critical Hit"
+    : fumble
+      ? "Miss · nat 1"
+      : hasAC
+        ? (hit ? "Hit" : "Miss")
+        : "No target AC";
+  // No AC means "unresolved": keep the card neutral instead of claiming a hit,
+  // but a natural 20 / natural 1 is decided regardless of the target.
+  const state = crit ? "wpn-crit" : fumble ? "wpn-miss" : !hasAC ? "" : hit ? "wpn-hit" : "wpn-miss";
+  const accent = accentFor(state);
+
+  const targetName = targetToken ? esc(targetToken.name) : "";
+  const subtitle = targetName
+    ? `${esc(actor.name)} &rarr; ${targetName}`
+    : esc(actor.name);
+
+  const content = `
+    <div class="wpn-card ${state}" style="${ST.card(accent)}">
+      ${cardHead(weapon, subtitle, `<span class="wpn-pill" style="${ST.pill(accent, !!state)}">${verdict}</span>`)}
+      <div class="wpn-attack" style="${ST.attack}">
+        <div class="wpn-total" style="${ST.total(accent)}">${total}</div>
+        <div class="wpn-breakdown" style="${ST.breakdown}">
+          <span class="wpn-die" style="${ST.die}">d20 ${d20}</span>
+          <span style="${ST.nowrap}" title="${esc(roll.formula)}">${signed(bonus)}</span>
+          ${hasAC && CFG.showTargetAC ? `<span class="wpn-sub" style="${ST.sub}; ${ST.nowrap}">vs AC ${ac}</span>` : ""}
+        </div>
+      </div>
+      ${hit ? `
+      <button type="button" class="wpn-dmg-btn" style="${ST.button}">
+        <i class="fa-solid fa-dice-d20" aria-hidden="true"></i>
+        <span class="wpn-btn-label">Roll Damage${crit ? " (critical)" : ""}</span>
+      </button>` : ""}
+    </div>`;
+
+  const speaker = speakerFor(actor);
+  const animated = await animateAll([roll], chatData({}), speaker);
+  await ChatMessage.create(messageData({
+    speaker,
+    content,
+    rolls: [roll],
+    flags: flagsFor({
+      "wpn-macro": {
+        kind: "attack",
+        actorRef: actorRef(actor),
+        itemId: weapon.id,
+        targetUuid,
+        crit,
+        hit
+      }
+    }, animated)
+  }));
+}
+
+/* -------------------------- damage + apply ------------------------------- */
+
+// Applies damage with the system's own API when it exists. Returns a result
+// object instead of throwing, so the card can say what happened.
+async function applyDamageTo(targetActor, damages, total) {
+  try {
+    if (typeof targetActor.applyDamage === "function") {
+      if (sysAtLeast("3.0.0")) {
+        // dnd5e 3.0+: DamageDescription[] so resistances / immunities apply
+        await targetActor.applyDamage(damages.map((d) => ({
+          value: d.value,
+          type: d.type,
+          properties: new Set(d.properties ?? [])
+        })));
+      } else {
+        await targetActor.applyDamage(total);       // dnd5e 1.x / 2.x: flat number
+      }
+    } else {
+      const hp = Number(targetActor.system?.attributes?.hp?.value ?? 0);
+      await targetActor.update({
+        "system.attributes.hp.value": Math.max(0, hp - total)
+      });
+    }
+    return { applied: true, error: null };
+  } catch (err) {
+    console.warn("wpn-macro | applyDamage failed:", err);
+    return { applied: false, error: err };
+  }
+}
+
+// A player cannot update a creature they do not own. Core has no way to grant
+// that temporarily, so the card carries a button for a GM instead of failing.
+function canApplyTo(actor) {
+  if (!actor) return false;
+  return game.user.isGM || actor.isOwner === true;
+}
+
+function sanitizeDamages(list) {
+  if (!Array.isArray(list)) return [];
+  return list.map((d) => ({
+    value: Math.max(0, Math.floor(Number(d?.value) || 0)),
+    type: String(d?.type ?? ""),
+    formula: String(d?.formula ?? ""),
+    properties: Array.isArray(d?.properties) ? d.properties.map(String) : []
+  }));
+}
+
+// Swap the "needs a GM" status line for `blockHtml` and drop the Apply button.
+const rewriteApplyBlock = (content, blockHtml) =>
+  editContent(content, (root) => {
+    root.querySelector(".wpn-status-needs-gm")?.replaceWith(htmlFragment(blockHtml));
+    root.querySelector(".wpn-apply-btn")?.remove();
+  });
+
+// GM-side of the handoff: apply the numbers already rolled by the player.
+async function handleApplyButton(btn) {
+  const labelEl = btn.querySelector(".wpn-btn-label") ?? btn;
+  const originalText = labelEl.textContent;
+  const reset = () => {
+    btn.disabled = false;
+    labelEl.textContent = originalText;
+  };
+
+  if (!game.user.isGM) {
+    ui.notifications.warn("Only a GM can apply this damage.");
+    return;
+  }
+  const activeGM = game.users?.activeGM ?? null;
+  if (activeGM && activeGM.id !== game.user.id) {
+    ui.notifications.warn(`Only the active GM (${esc(activeGM.name)}) can apply this damage.`);
+    return;
+  }
+
+  const message = messageFor(btn);
+  const data = message?.flags?.["wpn-macro"];
+  if (!message || data?.kind !== "damage") {
+    ui.notifications.error(LEGACY_CARD);
+    return;
+  }
+
+  // Applying twice would double the damage, and chat cards survive reloads.
+  if (data.applied) {
+    ui.notifications.warn("That damage was already applied.");
+    btn.disabled = true;
+    return;
+  }
+
+  // The card was written by a player; only trust numbers backed by its dice.
+  const damages = sanitizeDamages(data.damages);
+  const rollTotals = (message.rolls ?? []).map((r) => Math.max(0, Math.floor(Number(r?.total) || 0)));
+  const matches = damages.length > 0
+    && damages.length === rollTotals.length
+    && damages.every((d, i) => d.value === rollTotals[i]);
+  if (!matches) {
+    ui.notifications.error("The damage on this card does not match its dice; not applied.");
+    return;
+  }
+  const total = damages.reduce((sum, d) => sum + d.value, 0);
+
+  const author = message.author ?? message.user ?? null;
+  const attacker = resolveActor(data.actorRef);
+  if (attacker && author && !attacker.testUserPermission?.(author, "OWNER")) {
+    ui.notifications.error("The author of this card does not own the attacker; not applied.");
+    return;
+  }
+
+  const targetActor = resolveActor(data.targetUuid);
+  if (!targetActor) {
+    ui.notifications.error("That target no longer exists.");
+    return;
+  }
+
+  btn.disabled = true;
+  labelEl.textContent = "Applying…";
+
+  // Claim the message first so a second click (or reload) cannot apply again.
+  const original = String(message.content ?? "");
+  try {
+    await message.update({
+      content: rewriteApplyBlock(original, statusBlock("muted", "fa-hourglass-half", "Applying&hellip;")),
+      "flags.wpn-macro.applied": { at: Date.now(), by: game.user.id, total }
+    });
+  } catch (err) {
+    console.warn("wpn-macro | could not mark the message:", err);
+    ui.notifications.error(`Damage not applied: ${errText(err)}`);
+    reset();
+    return;
+  }
+
+  const result = await applyDamageTo(targetActor, damages, total);
+  if (!result.applied) {
+    try {
+      await message.update({ content: original, "flags.wpn-macro.-=applied": null });
+    } catch (err) {
+      console.error("wpn-macro | could not roll back the applied flag:", err);
+    }
+    ui.notifications.error(`Damage not applied: ${errText(result.error)}`);
+    reset();
+    return;
+  }
+
+  const appliedBlock = statusBlock(
+    "ok",
+    "fa-circle-check",
+    `Applied <strong>${total}</strong> to <strong>${esc(targetActor.name)}</strong>.`
+  ) + hpBar(targetActor);
+  try {
+    await message.update({ content: rewriteApplyBlock(original, appliedBlock) });
+  } catch (err) {
+    console.warn("wpn-macro | could not update the card text:", err);
+  }
+
+  ui.notifications.info(`Applied ${total} to ${esc(targetActor.name)}.`);
+}
+
+// Replace the attack card's Roll Damage button with a note once damage is rolled.
+const markDamageRolled = (content) =>
+  editContent(content, (root) => {
+    root.querySelector("button.wpn-dmg-btn:not(.wpn-apply-btn)")
+      ?.replaceWith(htmlFragment(statusBlock("muted", "fa-dice-d20", "Damage rolled.")));
+  });
+
+async function handleDamageButton(btn) {
+  const labelEl = btn.querySelector(".wpn-btn-label") ?? btn;
+  const originalText = labelEl.textContent;
+  const reset = () => {
+    btn.disabled = false;
+    labelEl.textContent = originalText;
+  };
+
+  const message = messageFor(btn);
+  const data = message?.flags?.["wpn-macro"];
+  if (!message || data?.kind !== "attack") {
+    ui.notifications.error(LEGACY_CARD);
+    return;
+  }
+  if (data.damageRolled) {
+    ui.notifications.warn("Damage for this attack was already rolled.");
+    btn.disabled = true;
+    return;
+  }
+
+  const actor = resolveActor(data.actorRef);
+  const weapon = actor?.items?.get(data.itemId);
+  if (!actor || !weapon) {
+    ui.notifications.error("That actor or weapon no longer exists.");
+    return;
+  }
+  if (!actor.isOwner) {
+    ui.notifications.warn(`Only an owner of ${esc(actor.name)} can roll this damage.`);
+    return;
+  }
+  if (message.canUserModify && !message.canUserModify(game.user, "update")) {
+    ui.notifications.warn("Only the player who rolled the attack, or a GM, can roll its damage.");
+    return;
+  }
+
+  const crit = data.crit === true;
+  const { parts, critBonus } = damageParts(weapon);
+  if (!parts.length) {
+    ui.notifications.error(`${esc(weapon.name)} has no damage formula.`);
+    return;
+  }
+
+  btn.disabled = true;
+  labelEl.textContent = "Rolling…";
+
+  // Claim the attack first: a reload or a second client cannot roll it again.
+  const original = String(message.content ?? "");
+  try {
+    await message.update({
+      content: markDamageRolled(original),
+      "flags.wpn-macro.damageRolled": { at: Date.now(), by: game.user.id }
+    });
+  } catch (err) {
+    console.warn("wpn-macro | could not mark the attack card:", err);
+    ui.notifications.error(`Damage not rolled: ${errText(err)}`);
+    reset();
+    return;
+  }
+  const unclaim = async () => {
+    try {
+      await message.update({ content: original, "flags.wpn-macro.-=damageRolled": null });
+    } catch (err) {
+      console.error("wpn-macro | could not roll back damageRolled:", err);
+    }
+  };
+
+  try {
+    const damages = [];
+    const rolls = [];
+    for (const [i, part] of parts.entries()) {
+      let formula = crit ? doubleDice(part.formula) : part.formula;
+      if (crit && i === 0 && critBonus) formula = `${formula} + ${critBonus}`;
+      let roll;
+      try {
+        roll = await evaluateRoll(new Roll(formula));
+      } catch (err) {
+        console.warn("wpn-macro | bad damage formula:", formula, err);
+        continue;
+      }
+      // Damage never goes below 0 (a negative part would heal in applyDamage).
+      damages.push({
+        value: Math.max(0, Math.floor(roll.total)),
+        type: part.type,
+        formula: roll.formula,
+        properties: part.properties ?? []
+      });
+      rolls.push(roll);
+    }
+
+    if (!damages.length) {
+      ui.notifications.error(`${esc(weapon.name)} could not be rolled.`);
+      await unclaim();
+      return;
+    }
+
+    const totalDamage = damages.reduce((sum, d) => sum + d.value, 0);
+
+    const speaker = speakerFor(actor);
+    const mode = chatData({});
+    const animated = await animateAll(rolls, mode, speaker);   // 3D dice first, then the result card
+
+    const targetActor = resolveActor(data.targetUuid);
+
+    let applied = false;
+    let failure = null;
+    let needsGM = false;
+
+    if (targetActor && CFG.autoApplyDamage) {
+      if (!canApplyTo(targetActor)) {
+        // Roll stands; a GM finishes the job from the card.
+        needsGM = true;
+      } else {
+        const result = await applyDamageTo(targetActor, damages, totalDamage);
+        applied = result.applied;
+        failure = result.error;
+      }
+    }
+
+    let status;
+    if (!targetActor) {
+      status = statusBlock("muted", "fa-circle-info", "No target &mdash; damage rolled but not applied.");
+    } else if (!CFG.autoApplyDamage) {
+      status = statusBlock("muted", "fa-circle-info", "Automatic application is disabled.");
+    } else if (needsGM) {
+      status = statusBlock(
+        "muted",
+        "fa-user-shield",
+        `<strong>${esc(targetActor.name)}</strong> is not yours to change.`
+          + " A GM can apply this damage with the button below.",
+        "wpn-status-needs-gm"
+      );
+    } else if (applied) {
+      status = statusBlock(
+        "ok",
+        "fa-circle-check",
+        `Applied <strong>${totalDamage}</strong> to <strong>${esc(targetActor.name)}</strong>.`
+      ) + hpBar(targetActor);
+    } else {
+      status = statusBlock(
+        "bad",
+        "fa-triangle-exclamation",
+        `Could not apply damage to <strong>${esc(targetActor.name)}</strong> (permission?).`
+      );
+    }
+
+    const wpnFlags = {
+      kind: "damage",
+      actorRef: actorRef(actor),
+      itemId: weapon.id,
+      targetUuid: data.targetUuid ?? "",
+      attackMessage: message.id,
+      crit,
+      damages,
+      total: totalDamage,
+      ...(applied ? { applied: { at: Date.now(), by: game.user.id, total: totalDamage } } : {})
+    };
+
+    const accent = crit ? COLORS.crit : COLORS.accent;
+    await ChatMessage.create(messageData({
+      speaker,
+      content: `
+        <div class="wpn-card" style="${ST.card(accent)}">
+          ${cardHead(weapon, `Damage${crit ? " &middot; critical" : ""} &middot; ${esc(actor.name)}`)}
+          <div class="wpn-damage-total" style="${ST.damageTotal(accent)}">${totalDamage}</div>
+          <div class="wpn-parts" style="${ST.parts}">
+            ${damages.map((d) => `
+              <span class="wpn-part" style="${ST.part}" title="${esc(d.formula)}">${d.value}${
+                d.type ? ` <span class="wpn-part-type" style="${ST.partType}">${esc(damageTypeLabel(d.type))}</span>` : ""
+              } <span class="wpn-part-formula" style="${ST.partFormula}">${esc(d.formula)}</span></span>`).join("")}
+          </div>
+          ${status}
+          ${needsGM ? `
+          <button type="button" class="wpn-dmg-btn wpn-apply-btn" style="${ST.button}"
+            data-apply="1"
+            title="Only the active GM can apply this damage">
+            <i class="fa-solid fa-user-shield" aria-hidden="true"></i>
+            <span class="wpn-btn-label">Apply ${totalDamage} to ${esc(targetActor.name)}</span>
+          </button>` : ""}
+        </div>`,
+      rolls,
+      flags: flagsFor({ "wpn-macro": wpnFlags }, animated)
+    }));
+
+    if (failure) ui.notifications.error(`Damage not applied: ${errText(failure)}`);
+  } catch (err) {
+    await unclaim();
+    throw err;
+  }
+}
+
+/* --------------------------- weapon picker ------------------------------- */
+
+function closeDialogFor(el) {
+  const apps = [
+    ...Object.values(ui.windows ?? {}),                          // V1 applications
+    ...(foundry.applications?.instances?.values?.() ?? [])       // ApplicationV2 (v12+)
+  ];
+  const app = apps.find((w) => {
+    const root = w.element instanceof HTMLElement ? w.element : w.element?.[0] ?? null;
+    return root?.contains?.(el);
+  });
+  app?.close?.();
+}
+
+async function handleWeaponRow(btn) {
+  if (btn.dataset.busy === "1") return;
+  const actor = resolveActor(btn.dataset.actorRef);
+  const weapon = actor?.items?.get(btn.dataset.weaponId);
+  if (!actor || !weapon) {
+    return ui.notifications.error("That actor or weapon no longer exists.");
+  }
+  if (CFG.requireTarget && ![...(game.user.targets ?? [])].length) {
+    return ui.notifications.warn("Target a token before attacking.");
+  }
+
+  btn.dataset.busy = "1";
+  try {
+    if (CFG.closeOnAttack) closeDialogFor(btn);
+    await rollAttack(actor, weapon);
+  } finally {
+    delete btn.dataset.busy;
+  }
+}
+
+// Handlers never reject: errors are logged and shown, so a listener installed
+// by an older copy of this macro does not produce unhandled rejections either.
+const safely = (fn) => (...args) =>
+  Promise.resolve()
+    .then(() => fn(...args))
+    .catch((err) => {
+      console.error("wpn-macro |", err);
+      ui.notifications.error(`Weapon macro: ${errText(err)}`);
+    });
+
+// Delegated listeners: registered once per page load, but they look the handlers
+// up on `game` at click time. Re-running the macro after editing it therefore
+// swaps in the new handlers instead of leaving old closures bound to the UI.
+// The key is versioned so a session that ran an older copy of this macro still
+// picks up the newer listeners without needing a reload.
+const LISTENER_KEY = "__wpnClickListenerV2";
+if (!game[LISTENER_KEY]) {
+  game[LISTENER_KEY] = true;
+  document.addEventListener("click", (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+
+    const run = (handler, el) => {
+      Promise.resolve(handler?.(el)).catch((err) => console.error("wpn-macro |", err));
+    };
+
+    const dmgBtn = target.closest("button.wpn-dmg-btn");
+    if (dmgBtn && !dmgBtn.disabled) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (dmgBtn.dataset.apply === "1") run(game.__wpnApplyHandler, dmgBtn);
+      else run(game.__wpnDamageHandler, dmgBtn);
+      return;
+    }
+
+    const row = target.closest("button.wpn-row[data-weapon-id]");
+    if (row) {
+      event.preventDefault();
+      event.stopPropagation();
+      run(game.__wpnAttackHandler, row);
+    }
+  });
+}
+game.__wpnDamageHandler = safely(handleDamageButton);
+game.__wpnApplyHandler = safely(handleApplyButton);
+game.__wpnAttackHandler = safely(handleWeaponRow);
+
+ensureStyle("wpn-macro-card-style", cardHoverStyle);
+installDsnSkipFallback();
+
+/* ------------------------------- main ------------------------------------ */
+
+// Combat master publishes the actor it is showing (valid for 5 seconds) and
+// selects its token, so a macro launched from that window attacks with the same
+// creature the window names. Without the hint this behaves exactly like the
+// standalone macro.
+function combatMasterActor() {
+  const hint = game.__combatMasterActor;
+  if (!hint || !(Date.now() - (hint.at ?? 0) < 5000)) return null;
+  const doc = uuidSync(hint.tokenUuid)?.actor ?? uuidSync(hint.actorUuid);
+  return doc?.documentName === "Actor" ? doc : null;
+}
+
+const actor = combatMasterActor()
+  ?? canvas?.tokens?.controlled?.[0]?.actor
+  ?? game.user.character
+  ?? null;
+if (!actor) {
+  return ui.notifications.warn("Select a token (or assign yourself a character) first.");
+}
+
+const weapons = actor.items
+  .filter((i) => i.type === "weapon")
+  .filter((i) => (CFG.onlyEquipped ? i.system?.equipped === true : true))
+  .sort((a, b) => {
+    // Equipped weapons first, then alphabetical.
+    const equipped = Number(b.system?.equipped === true) - Number(a.system?.equipped === true);
+    return equipped || a.name.localeCompare(b.name);
+  });
+
+if (!weapons.length) {
+  return ui.notifications.warn(`${esc(actor.name)} has no weapons.`);
+}
+
+const { token: targetToken, ac, hasAC } = targetInfo();
+const rangeCtx = rangeContext(actor, targetToken);
+
+const distanceBadge = rangeCtx
+  ? ` <span class="wpn-ac" title="Distance between the closest squares">${
+      Math.round(rangeCtx.distance * 10) / 10} ${esc(rangeCtx.units)}</span>`
+  : "";
+
+const targetRow = targetToken
+  ? `<span class="wpn-target"><i class="fa-solid fa-crosshairs" aria-hidden="true"></i>
+       ${esc(targetToken.name)}${hasAC && CFG.showTargetAC ? ` <span class="wpn-ac">AC ${ac}</span>` : ""}${distanceBadge}</span>`
+  : `<span class="wpn-target wpn-target-none"><i class="fa-solid fa-crosshairs" aria-hidden="true"></i>
+       No target selected &mdash; hit/miss cannot be determined</span>`;
+
+const attackerRef = actorRef(actor);
+
+const rows = weapons.map((w) => {
+  const { parts } = damageParts(w);
+  const type = parts[0]?.type ?? "";
+  const stowed = w.system?.equipped === false;
+  const range = weaponRange(w);
+  const verdict = rangeVerdict(range, rangeCtx);
+  const rangeTag = verdict
+    ? `<span class="wpn-tag wpn-tag-${verdict.state}" title="${esc(rangeText(range, rangeCtx))}">${esc(verdict.text)}</span>`
+    : "";
+  return `
+    <button type="button" class="wpn-row${stowed ? " wpn-stowed" : ""}${verdict ? ` wpn-range-${verdict.state}` : ""}"
+            data-actor-ref="${esc(attackerRef)}" data-weapon-id="${esc(w.id)}">
+      <img class="wpn-icon" src="${esc(weaponIcon(w))}" alt="" />
+      <span class="wpn-row-main">
+        <span class="wpn-row-name" title="${esc(w.name)}">${esc(w.name)}</span>
+        <span class="wpn-row-tags">
+          ${rangeTag}
+          ${type ? `<span class="wpn-tag">${esc(damageTypeLabel(type))}</span>` : ""}
+          ${stowed ? `<span class="wpn-tag wpn-tag-muted">Stowed</span>` : ""}
+        </span>
+      </span>
+      <span class="wpn-stat">
+        <span class="wpn-stat-label">To Hit</span>
+        <span class="wpn-stat-value">${esc(toHitText(w))}</span>
+      </span>
+      <span class="wpn-stat">
+        <span class="wpn-stat-label">Damage</span>
+        <span class="wpn-stat-value">${esc(damageText(w, parts))}</span>
+      </span>
+      <i class="fa-solid fa-dice-d20 wpn-go" aria-hidden="true"></i>
+    </button>`;
+}).join("");
+
+const dialogStyle = `
+  .wpn-weapon-dialog .dialog-content { padding: 8px 10px 4px; }
+  .wpn-weapon-dialog .dialog-buttons { flex: 0 0 auto; padding-top: 4px; }
+
+  .wpn-dialog { display: flex; flex-direction: column; gap: 8px; }
+
+  .wpn-dialog-head {
+    display: flex; align-items: center; gap: 10px;
+    padding-bottom: 8px; border-bottom: 1px solid rgba(0, 0, 0, .12);
+  }
+  .wpn-portrait {
+    width: 40px; height: 40px; flex: 0 0 40px; object-fit: cover;
+    border: 1px solid rgba(0, 0, 0, .2); border-radius: 5px;
+    background: rgba(0, 0, 0, .05);
+  }
+  .wpn-actor { font-size: 1.05em; font-weight: 700; line-height: 1.2; }
+  .wpn-target-row {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 5px;
+    margin-top: 2px; font-size: .85em;
+  }
+  .wpn-target { display: inline-flex; align-items: center; gap: 5px; opacity: .8; }
+  .wpn-target i { opacity: .7; }
+  .wpn-target-none { color: #b42318; opacity: 1; }
+  .wpn-ac {
+    padding: 0 5px; border-radius: 3px; background: rgba(0, 0, 0, .07);
+    font-weight: 600; font-variant-numeric: tabular-nums;
+  }
+
+  .wpn-list {
+    display: flex; flex-direction: column; gap: 2px;
+    max-height: 42vh; overflow-y: auto; margin: 0 -4px; padding: 0 4px;
+  }
+  .wpn-row {
+    display: grid; grid-template-columns: 32px minmax(0, 1fr) auto auto 16px;
+    align-items: center; gap: 8px; width: 100%;
+    /* Foundry core gives every <button> height: var(--button-size); rows need
+       to grow with their two lines of content or icons overlap the text. */
+    height: auto; min-height: 0; line-height: 1.2;
+    padding: 5px 6px;
+    font-family: inherit; font-size: inherit; text-align: left;
+    color: inherit; background: transparent; cursor: pointer;
+    border: 1px solid transparent; border-radius: 4px;
+    transition: background .1s ease, border-color .1s ease;
+  }
+  .wpn-row:hover { background: rgba(0, 0, 0, .055); border-color: rgba(0, 0, 0, .12); }
+  .wpn-row:active { background: rgba(0, 0, 0, .09); }
+  .wpn-row:focus-visible { outline: 2px solid #7a5c2e; outline-offset: -2px; }
+
+  .wpn-icon {
+    width: 32px; height: 32px; object-fit: cover; border-radius: 4px;
+    border: 1px solid rgba(0, 0, 0, .15); background: rgba(0, 0, 0, .05);
+  }
+  .wpn-row-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .wpn-row-name {
+    font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .wpn-row-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+  .wpn-tag {
+    padding: 0 5px; border-radius: 999px;
+    font-size: .72em; background: rgba(0, 0, 0, .07); opacity: .8;
+  }
+  .wpn-tag-muted { font-style: italic; }
+  .wpn-stowed .wpn-row-name { opacity: .72; }
+
+  .wpn-tag-ok { background: rgba(26, 127, 55, .16); color: #1a7f37; font-weight: 600; opacity: 1; }
+  .wpn-tag-disadv { background: rgba(148, 102, 13, .16); color: #94660d; font-weight: 600; opacity: 1; }
+  .wpn-tag-out { background: rgba(180, 35, 24, .12); color: #b42318; font-weight: 600; opacity: 1; }
+  .wpn-row.wpn-range-ok {
+    background: rgba(26, 127, 55, .07); border-color: rgba(26, 127, 55, .4);
+    box-shadow: inset 3px 0 0 #1a7f37;
+  }
+  .wpn-row.wpn-range-ok:hover { background: rgba(26, 127, 55, .13); border-color: rgba(26, 127, 55, .55); }
+  .wpn-row.wpn-range-disadv { box-shadow: inset 3px 0 0 #94660d; }
+  .wpn-row.wpn-range-out { opacity: .55; }
+  .wpn-row.wpn-range-out:hover, .wpn-row.wpn-range-out:focus-visible { opacity: .85; }
+
+  .wpn-stat { display: flex; flex-direction: column; align-items: flex-end; line-height: 1.15; }
+  .wpn-stat-label {
+    font-size: .68em; text-transform: uppercase; letter-spacing: .05em; opacity: .55;
+  }
+  .wpn-stat-value { font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+  .wpn-go { opacity: .35; transition: opacity .1s ease; }
+  .wpn-row:hover .wpn-go { opacity: .9; }
+
+  .wpn-hint {
+    display: flex; align-items: center; gap: 5px;
+    margin: 0; font-size: .8em; opacity: .65;
+  }
+`;
+
+ensureStyle("wpn-macro-dialog-style", dialogStyle);
+
+const dialogTitle = `Attack with ${actor.name}`;
+const dialogContent = `
+    <div class="wpn-dialog">
+      <header class="wpn-dialog-head">
+        <img class="wpn-portrait" src="${esc(actor.img ?? "icons/svg/mystery-man.svg")}" alt="" />
+        <div>
+          <div class="wpn-actor">${esc(actor.name)}</div>
+          <div class="wpn-target-row">${targetRow}</div>
+        </div>
+      </header>
+      <div class="wpn-list">${rows}</div>
+      <p class="wpn-hint">
+        <i class="fa-solid fa-hand-pointer" aria-hidden="true"></i>
+        Pick a weapon to roll the attack.
+      </p>
+    </div>`;
+
+// Enter on a focused row attacks. Handling it on the row (and stopping it there)
+// keeps the dialog's own Enter handling from submitting or closing the window.
+function bindRows(root) {
+  root?.querySelectorAll?.("button.wpn-row").forEach((row, i) => {
+    // Re-assert the row data in case the dialog content was sanitized.
+    row.dataset.actorRef ||= attackerRef;
+    row.dataset.weaponId ||= weapons[i]?.id ?? "";
+    row.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter") return;
+      event.preventDefault();
+      event.stopPropagation();
+      game.__wpnAttackHandler?.(row);
+    });
+  });
+}
+
+const DialogV2 = foundry.applications?.api?.DialogV2;
+if (DialogV2) {
+  // v13+ cleans string content with cleanHTML; an attribute-less <div> is used
+  // as-is. v12 only accepts a string (and does not clean it).
+  let content = dialogContent;
+  if (FOUNDRY_GEN >= 13) {
+    content = document.createElement("div");
+    content.innerHTML = dialogContent;
+  }
+  const dialog = new DialogV2({
+    window: { title: esc(dialogTitle), resizable: true },
+    position: { width: 640 },
+    classes: ["wpn-weapon-dialog"],
+    content,
+    buttons: [{ action: "close", label: "Close", default: true }],
+    rejectClose: false
+  });
+  Promise.resolve(dialog.render({ force: true }))
+    .then(() => {
+      const root = dialog.element;
+      // Show the title as plain text regardless of how the frame renders it.
+      const heading = dialog.window?.title ?? root?.querySelector?.(".window-title");
+      if (heading) heading.textContent = dialogTitle;
+      bindRows(root);
+    })
+    .catch((err) => console.error("wpn-macro | weapon dialog failed:", err));
+} else {
+  new Dialog({
+    // The V1 window header escapes the title itself.
+    title: dialogTitle,
+    content: dialogContent,
+    buttons: {
+      close: { label: "Close" }
+    },
+    // V1 Dialog turns Enter inside the window into a dialog-button submit, which
+    // swallows the row's native click; handle Enter on the rows before it does.
+    render: (html) => bindRows(html instanceof HTMLElement ? html : html?.[0]),
+    close: () => {}
+  }, {
+    classes: ["dialog", "wpn-weapon-dialog"],
+    width: 640,
+    resizable: true
+  }).render(true);
+}

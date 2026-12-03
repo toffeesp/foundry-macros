@@ -1,0 +1,2679 @@
+/* ============================================================================
+   FOUNDRY VTT MACRO — Combat master (D&D 5e)
+
+   One window for a player's whole turn:
+
+     • Action economy tracker: action / bonus action / reaction / free object
+       interaction / movement, with automatic movement measurement and an
+       automatic reset when a combatant's turn begins.
+     • Target panel: this user's current targets, with distance from the
+       window's token, disposition, a health bar without numbers, and AC for
+       the GM and owners. Click a
+       target to pan to it, ✕ to stop targeting it.
+     • Features panel: limited-use features (Second Wind, Action Surge, Rage,
+       Channel Divinity, Ki / Focus points, ...) with uses left and recovery.
+       "Use" runs the system's own item workflow (uses are spent, healing and
+       chat cards happen as on the sheet) and marks the matching action /
+       bonus / reaction slot. Click a pip, or the -/+ buttons, to fix uses.
+       Spell slots (levels 1-9 and Pact Magic) are tracked in the same panel.
+     • Death saving throws: at 0 HP a character gets a death-save panel with
+       success / failure marks, a roll button (the system's own rollDeathSave,
+       so nat 1 / nat 20 and stabilising follow the 5e rules) and a clear button.
+     • Automatic slots: in a started encounter, using a spell, feature, item
+       or weapon (sheet, Cast tile, Features panel, weapon-attack-damage.js)
+       marks its Action / Bonus / Reaction slot; opportunity attacks mark the
+       Reaction. Read from chat messages, so every client agrees.
+     • Turn control: "End turn" advances the combat tracker (Combat#nextTurn),
+       so turn hooks and modules fire normally. Starts the encounter if needed.
+     • Launchers for the other player macros, run by name from the macro
+       directory: weapon attack, cast spell, saving throw and target picker.
+       The opportunity-attack watcher is not a tile: the GM switches it on by
+       running opportunity-attacks.js directly.
+
+   Setup
+     • Create a Script macro for each companion file, using the file name as
+       the macro name (or edit CFG.macroNames below to match your names).
+       attack        weapon-attack-damage.js
+       cast          cast-spell.js
+       save          roll-saving-throw.js  (built-in fallback if it is missing)
+       target        target-next-clicked-token.js (-lite copy also accepted)
+     • Create this macro as a Script macro too. Keep it in the hotbar.
+     • Shortcut: a GM can run GM/install-combat-macros.js once instead. It
+       creates every missing macro above with the right name and lets players
+       run them.
+
+   Notes
+     • State lives in game.__actionTrackerStates, keyed by combatant, so the
+       standalone action-tracker script can be run later without losing data.
+     • This macro owns the tracker's hooks. Running action-tracker afterwards
+       re-points the same handlers; do not run both windows at once.
+     • Movement is measured on every client, so the GM and the player see the
+       same numbers: on v13+ from the moveToken hook (the measured path,
+       including Ctrl+Z undo), on v11/v12 from updateToken (a straight line
+       from the last known position).
+     • The window follows the turn only when that creature belongs to you (or
+       you are the GM); otherwise it shows your selected token. Right before
+       running a companion macro it selects that token and publishes the actor
+       in game.__combatMasterActor (valid for 5 seconds), so the attack and cast
+       macros use the same creature this window names. Hotbar runs are not
+       affected.
+     • End turn follows core's own rule: a GM may always advance, and a player
+       may advance while their own creature has the turn. Starting the
+       encounter needs a GM. The combat document has no ownership field, so a
+       player can never be granted OWNER on it.
+     • Run end-combat.js (GM) to close the encounter; deleting it (or its
+       reset flag, when the encounter is kept) clears slots and movement on
+       every client that has this window open.
+     • Hidden combatants, and tokens whose Display Name setting hides the name
+       from you, show as "Unknown creature" to players and in chat.
+     • The window is an ApplicationV2 on Foundry v12+ and a classic Dialog on
+       v11.
+
+   Foundry v11 - v14. D&D 5e.
+   ========================================================================== */
+
+(async () => {
+  if (!game?.system) return;
+  if (game.system.id !== "dnd5e") {
+    ui.notifications.warn("Combat master is tuned for D&D 5e.");
+  }
+
+  const CFG = {
+    width: 520,
+    followCombatant: true,      // window follows the current turn
+    trackMovement: true,        // subtract token movement from the budget
+    autoReset: true,            // refresh slots when a combatant's turn starts
+    announce: "notification",   // turn change: "notification" | "chat" | "none"
+    whisperGM: false,           // chat mode only
+    deathSaveTypes: ["character"], // actor types that get the death-save panel
+    featureTypes: ["feat"],     // item types listed in the Features panel
+    featureFilter: "limited",   // "limited" = only features with uses; "active" = also any action/bonus/reaction feature
+    autoMarkSlots: true,        // mark action / bonus / reaction when a spell, feature, item or attack is used in combat
+    macroNames: {
+      attack: ["weapon-attack-damage", "Weapon Attack & Damage", "Attack"],
+      cast: ["cast-spell", "Cast a spell", "Cast Spell"],
+      save: [
+        "roll-saving-throw",
+        "Roll Saving Throw",
+        "Saving Throw",
+        "saving-throw",
+        "roll-saving-throws",
+        "Saving Throws",
+        "Roll Save",
+        "Save"
+      ],
+      target: [
+        "target-next-clicked-token",
+        "Target Next Clicked Token",
+        "target-next-clicked-token-lite"
+      ]
+    },
+    // Macros no tile may run, even through a loose name match ("Opportunity
+    // Attacks" holds "attack"). The GM runs the opportunity watcher directly.
+    reservedMacroNames: ["opportunity-attacks", "Opportunity Attacks"]
+  };
+
+  const DIALOG_KEY = "__combatMasterDialog";
+  const STATE_KEY = "__actionTrackerStates";
+  const POS_KEY = "__tokenPosCache";           // shared with action-tracker.js
+  const CLICK_KEY = "__combatMasterClickV2";
+  const KEY_KEY = "__combatMasterKeyV1";
+  const ACTOR_KEY = "__combatMasterActor";     // shared with companion macros
+  const HOOK_KEY = "__actionTrackerHooksV1";   // shared with action-tracker.js
+  const HOOK_KEY_V2 = "__actionTrackerHooksV2"; // shared with action-tracker.js
+
+  // Bumped whenever the window code changes, so check-combat-master.js can
+  // tell a fresh paste from a stale one.
+  game.__combatMasterVersion = "2026-11-30";
+
+  const esc = (v) => { const s = String(v ?? ""); const f = foundry.utils?.escapeHTML; return f ? f(s) : s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]); };
+  const normalize = (s) => String(s ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+
+  // Hidden combatants keep their secret: players (and anything posted to chat)
+  // only learn that something acts.
+  const isSecret = (c, publicView = false) => !!c?.hidden && (publicView || !game.user.isGM);
+
+  // A name is also secret when the token's own "Display Name" setting would
+  // not show it to this user (CONST.TOKEN_DISPLAY_MODES): non-owners only see
+  // names set to Hover or Always. Secret-disposition tokens never show it.
+  // Chat posts are read by everyone, so publicView applies the non-owner rule
+  // even for the GM.
+  function nameVisible(c, publicView = false) {
+    if (!publicView && game.user.isGM) return true;
+    const doc = c?.token ?? null;            // Combatant#token is the TokenDocument
+    if (!doc) return true;
+    if (!publicView && (doc.isOwner || c?.isOwner)) return true;
+
+    const dispositions = CONST.TOKEN_DISPOSITIONS ?? {};
+    if (dispositions.SECRET !== undefined && doc.disposition === dispositions.SECRET) return false;
+
+    const modes = CONST.TOKEN_DISPLAY_MODES ?? { HOVER: 30, ALWAYS: 50 };
+    const mode = Number(doc.displayName);
+    return mode === modes.HOVER || mode === modes.ALWAYS;
+  }
+
+  const label = (c, publicView = false) =>
+    isSecret(c, publicView) || !nameVisible(c, publicView)
+      ? "Unknown creature"
+      : (c?.name ?? c?.token?.name ?? "—");
+
+  const SLOTS = [
+    { id: "action", label: "Action", icon: "fa-bolt", cls: "wpn-cm-action" },
+    { id: "bonus", label: "Bonus", icon: "fa-circle-plus", cls: "wpn-cm-bonus" },
+    { id: "reaction", label: "Reaction", icon: "fa-reply", cls: "wpn-cm-reaction" }
+  ];
+
+  const LAUNCHERS = [
+    { id: "attack", label: "Attack", icon: "fa-dice-d20", hint: "Weapon attack, then damage" },
+    {
+      id: "cast",
+      label: "Cast",
+      icon: "fa-wand-magic-sparkles",
+      hint: "Pick a spell and cast it",
+      // Same test cast-spell.js uses before it opens.
+      unavailableHint: "No spells",
+      unavailable: (entry) =>
+        entry && !entry.actor.items?.some?.((i) => i.type === "spell") ? `${entry.actor.name} has no spells` : ""
+    },
+    { id: "save", label: "Save", icon: "fa-shield-halved", hint: "Saving throw for selected tokens" },
+    { id: "target", label: "Target", icon: "fa-crosshairs", hint: "Click a token to target it" }
+  ];
+
+  let view = "hub";
+  let lastStatus = "";
+  let busy = null;
+
+  /* ----------------------------- state store ------------------------------ */
+
+  const freshState = () => ({
+    action: false, bonus: false, reaction: false, free: false, dash: false, moved: 0
+  });
+
+  function states() {
+    return (game[STATE_KEY] ??= {});
+  }
+
+  function getState(key) {
+    return (states()[key] ??= freshState());
+  }
+
+  /* ---------------------------- actor resolution --------------------------- */
+
+  function combatantFor(actor) {
+    const combat = activeCombat();
+    if (!combat?.started || !actor) return null;
+    if (combat.combatant?.actor === actor) return combat.combatant;
+    return combat.combatants?.find((c) => c.actor === actor) ?? null;
+  }
+
+  function activeEntry() {
+    const combat = activeCombat();
+    const currentActor = combat?.started ? combat.combatant?.actor : null;
+
+    // Follow the turn only when the turn belongs to this user. Otherwise a
+    // player whose turn is not up would see (and roll for) another creature.
+    const ownsTurn = !!currentActor && (game.user.isGM || currentActor.isOwner);
+    const current = CFG.followCombatant && ownsTurn ? currentActor : null;
+
+    const actor = current
+      ?? canvas?.tokens?.controlled?.[0]?.actor
+      ?? game.user.character
+      ?? null;
+    if (!actor) return null;
+
+    const combatant = combatantFor(actor);
+    const key = combatant ? `c:${combatant.id}` : `a:${actor.id}`;
+    const tokenId = combatant?.tokenId
+      ?? canvas?.tokens?.controlled?.find((t) => t.actor === actor)?.id
+      ?? (actor.isToken ? actor.token?.id ?? null : null);
+
+    return { actor, combatant, key, tokenId };
+  }
+
+  // Companion macros are separate scripts, so they cannot see `entry`. Publish
+  // the actor this window is showing, and select its token, so a macro that
+  // reads canvas.tokens.controlled[0] resolves the same actor. Called only
+  // right before a launch: consumers honour the hint for 5 seconds, so hotbar
+  // runs keep using the user's own selection. UUIDs keep unlinked tokens
+  // pointing at their synthetic actor instead of the base actor.
+  function publishActiveActor(entry) {
+    if (!entry) {
+      game[ACTOR_KEY] = null;
+      return entry;
+    }
+
+    const token = entry.tokenId ? canvas?.tokens?.get?.(entry.tokenId) ?? null : null;
+    game[ACTOR_KEY] = {
+      actorUuid: entry.actor.uuid,
+      tokenUuid: token?.document?.uuid ?? null,
+      actorId: entry.actor.id,
+      tokenId: entry.tokenId ?? null,
+      name: entry.actor.name,
+      combatId: activeCombat()?.id ?? null,
+      at: Date.now()
+    };
+
+    return entry;
+  }
+
+  // Returns true when the window's token is the only selection afterwards.
+  // A multi-token selection is left alone: the Save tile rolls for all of them.
+  async function selectActiveToken(entry) {
+    if (!entry?.tokenId || !canvas?.tokens) return false;
+
+    const controlled = canvas.tokens.controlled ?? [];
+    if (controlled.length > 1) return false;
+
+    const token = canvas.tokens.get(entry.tokenId);
+    if (!token || token.isPreview) return false;
+    if (controlled.length === 1 && controlled[0].id === token.id) return true;
+
+    try {
+      if (typeof token.control !== "function") return false;
+      // control() returns false when this user may not control the token.
+      return (await token.control({ releaseOthers: true })) !== false;
+    } catch (err) {
+      console.debug("combat-master | cannot select the token:", err);
+      return false;
+    }
+  }
+
+  /* ------------------------------- helpers -------------------------------- */
+
+  const MOVE_MODES = ["walk", "fly", "swim", "climb", "burrow"];
+
+  // Budget is the creature's fastest speed (a flying-only creature is not
+  // stuck at 0), doubled while Dash is on.
+  function movementFor(actor, st = null) {
+    const attrs = actor?.system?.attributes ?? {};
+    const move = attrs.movement ?? {};
+    const units = move.units || attrs.speed?.units || canvas?.scene?.grid?.units || "ft";
+
+    let best = null;
+    let mode = "walk";
+    for (const m of MOVE_MODES) {
+      const raw = move[m];
+      if (raw === null || raw === undefined || raw === "") continue;
+      const v = Number(raw);
+      if (Number.isFinite(v) && (best === null || v > best)) {
+        best = v;
+        mode = m;
+      }
+    }
+    if (best === null) {
+      const legacy = Number(attrs.speed?.value);
+      best = Number.isFinite(legacy) ? legacy : 30;
+    }
+
+    const base = Math.max(0, best);
+    const dash = !!st?.dash;
+    return { max: dash ? base * 2 : base, base, units, mode, dash };
+  }
+
+  // Step for the ± buttons: one grid space in the scene's own units.
+  function gridStep() {
+    const grid = canvas?.scene?.grid ?? {};
+    const distance = Number(grid.distance);
+    return {
+      step: Number.isFinite(distance) && distance > 0 ? distance : 5,
+      units: grid.units || "ft"
+    };
+  }
+
+  // Foundry v12+ uses grid.measurePath(); v11 uses grid.measureDistance().
+  function measureBetween(from, to) {
+    const grid = canvas?.grid;
+    if (!grid) return 0;
+    if (typeof grid.measurePath === "function") {
+      return Number(grid.measurePath([from, to])?.distance) || 0;
+    }
+    if (typeof grid.measureDistance === "function") {
+      return Number(grid.measureDistance(from, to, { gridSpaces: true })) || 0;
+    }
+    const size = canvas.dimensions?.size || 1;
+    const unit = canvas.dimensions?.distance || 5;
+    return (Math.hypot(to.x - from.x, to.y - from.y) / size) * unit;
+  }
+
+  /* ------------------------------- targets -------------------------------- */
+  // Targets belong to the user, not the token: this lists what this user has
+  // targeted (what the attack and cast macros will use), measured from the
+  // token this window shows.
+
+  // Grid-cell centres a token covers, so large creatures measure from their
+  // nearest square, as 5e does.
+  function tokenCells(token) {
+    const doc = token.document ?? token;
+    const size = canvas.dimensions?.size || canvas.grid?.size || 100;
+    const w = Math.max(Number(doc.width) || 1, 0.1);
+    const h = Math.max(Number(doc.height) || 1, 0.1);
+    const nx = Math.max(1, Math.ceil(w));
+    const ny = Math.max(1, Math.ceil(h));
+    const cells = [];
+    for (let i = 0; i < nx; i++) {
+      for (let j = 0; j < ny; j++) {
+        cells.push({
+          x: doc.x + ((i + 0.5) * w * size) / nx,
+          y: doc.y + ((j + 0.5) * h * size) / ny
+        });
+      }
+    }
+    return cells;
+  }
+
+  // Scene units between the closest squares; height counts like a diagonal.
+  function tokenDistance(a, b) {
+    let best = Infinity;
+    const cellsB = tokenCells(b);
+    for (const p of tokenCells(a)) {
+      for (const q of cellsB) {
+        const d = measureBetween(p, q);
+        if (Number.isFinite(d) && d < best) best = d;
+      }
+    }
+    const dz = Math.abs((Number(a.document?.elevation) || 0) - (Number(b.document?.elevation) || 0));
+    return Math.max(best, dz);
+  }
+
+  function currentTargets() {
+    const scene = canvas?.scene;
+    return Array.from(game.user.targets ?? [])
+      .filter((t) => t?.document && (!scene || t.document.parent === scene));
+  }
+
+  // Same naming rules as combatants: hidden or unnamed tokens stay "Unknown
+  // creature" for players and in chat.
+  function tokenLabel(token, publicView = false) {
+    const doc = token.document;
+    return label({ token: doc, hidden: doc.hidden, isOwner: doc.isOwner, name: doc.name }, publicView);
+  }
+
+  function dispositionOf(token) {
+    const D = CONST.TOKEN_DISPOSITIONS ?? { SECRET: -2, HOSTILE: -1, NEUTRAL: 0, FRIENDLY: 1 };
+    const d = token.document?.disposition;
+    if (d === D.HOSTILE) return { cls: "is-hostile", text: "Hostile" };
+    if (d === D.FRIENDLY) return { cls: "is-friendly", text: "Friendly" };
+    if (d === D.NEUTRAL) return { cls: "is-neutral", text: "Neutral" };
+    return { cls: "", text: "" };
+  }
+
+  function targetDistanceText(entry, target) {
+    const from = (entry?.tokenId ? canvas?.tokens?.get?.(entry.tokenId) : null)
+      ?? entry?.actor?.getActiveTokens?.()?.[0]
+      ?? null;
+    if (!from || from === target) return "";
+    const d = tokenDistance(from, target);
+    if (!Number.isFinite(d)) return "";
+    const units = canvas?.scene?.grid?.units || canvas?.scene?.gridUnits || "ft";
+    return `${Math.round(d * 10) / 10} ${units}`;
+  }
+
+  // AC only for the GM and the target's owners. Hit points are never shown as
+  // numbers: see targetHealth().
+  function targetStats(target) {
+    const actor = target.actor;
+    if (!actor || !(game.user.isGM || actor.isOwner)) return "";
+    const ac = Number(actor.system?.attributes?.ac?.value);
+    return Number.isFinite(ac) ? `AC ${ac}` : "";
+  }
+
+  // Health bar with no values, shown to everyone. The fill snaps to 10% steps
+  // (any creature above 0 keeps a sliver), so the width does not give the
+  // exact hit points away.
+  function targetHealth(target) {
+    const hp = target.actor?.system?.attributes?.hp;
+    const value = Number(hp?.value);
+    const max = Number(hp?.effectiveMax ?? hp?.max);
+    if (!Number.isFinite(value) || !Number.isFinite(max) || max <= 0) return null;
+
+    const ratio = Math.max(0, Math.min(1, value / max));
+    const pct = ratio <= 0 ? 0 : Math.max(10, Math.ceil(ratio * 10) * 10);
+    if (pct <= 0) return { pct, cls: "is-down", text: "Down" };
+    if (pct <= 25) return { pct, cls: "is-low", text: "Badly hurt" };
+    if (pct <= 50) return { pct, cls: "is-mid", text: "Bloodied" };
+    return { pct, cls: "is-high", text: "Healthy" };
+  }
+
+  async function untarget(tokens) {
+    for (const t of tokens) {
+      try {
+        t.setTarget(false, { releaseOthers: false, groupSelection: true });
+      } catch (err) {
+        console.warn("combat-master | could not release target:", err);
+      }
+    }
+    game.user.broadcastActivity?.({ targets: Array.from(game.user.targets ?? []).map((t) => t.id) });
+  }
+
+  function panTo(token) {
+    const c = token?.center;
+    if (!c || !token.visible) return;
+    canvas.animatePan?.({ x: c.x, y: c.y });
+  }
+
+  // The running encounter on the scene this user is looking at. game.combat
+  // may point at a viewed but unstarted encounter, so a started one on the
+  // current scene wins. Encounters on other scenes are never returned: their
+  // tokens are not on this canvas.
+  function activeCombat() {
+    const direct = game.combat;
+    if (direct?.started) return direct;
+
+    const sceneId = canvas?.scene?.id;
+    const startedHere = sceneId
+      ? game.combats?.find?.((c) => c.started && c.scene?.id === sceneId)
+      : null;
+    if (startedHere) return startedHere;
+
+    return game.combat ?? null;
+  }
+
+  // Turn numbers skip hidden combatants for players and for chat posts, so the
+  // count does not reveal that something unseen is in the fight.
+  function combatLine(actor, publicView = false) {
+    const combat = activeCombat();
+    if (!combat?.started) return "Out of combat";
+
+    const turns = Array.from(combat.turns ?? []).filter((t) => !isSecret(t, publicView));
+    const current = combat.combatant;
+    const index = current ? turns.indexOf(current) : -1;
+    const turnText = index >= 0 ? ` · Turn ${index + 1} of ${turns.length}` : "";
+    const line = `Round ${combat.round ?? 1}${turnText}`;
+    return current?.actor === actor ? line : `${line} · not current turn`;
+  }
+
+  // Core's own rule for Combat#nextTurn: the GM may always advance, and a
+  // player may advance while their own creature has the turn. The combat
+  // document itself has no ownership field, so testing OWNER on the Combat is
+  // always false for players and must not be used here.
+  function ownsCurrentTurn(combat) {
+    const combatant = combat?.combatant;
+    if (!combatant) return false;
+
+    // Core's own turn test, used by the tracker to decide who may act.
+    if (combatant.players?.includes?.(game.user)) return true;
+    if (combatant.isOwner === true) return true;
+    if (typeof combatant.testUserPermission === "function") {
+      return combatant.testUserPermission(game.user, "OWNER") === true;
+    }
+
+    const actor = combatant.actor;
+    if (!actor) return false;
+    if (typeof actor.testUserPermission === "function") {
+      return actor.testUserPermission(game.user, "OWNER") === true;
+    }
+    return actor.isOwner === true;
+  }
+
+  function canEndTurn() {
+    const combat = activeCombat();
+    if (!combat) return false;
+    if (game.user.isGM) return true;
+    // Only a GM can start the encounter.
+    if (!combat.started) return false;
+    return ownsCurrentTurn(combat);
+  }
+
+  /* ---------------------------- macro lookup ------------------------------ */
+
+  function allMacros() {
+    return game.macros?.contents ?? Array.from(game.macros ?? []);
+  }
+
+  // Loose (substring) matches need at least this many characters, so short
+  // macro names such as "At" or "Ca" never hijack a launcher.
+  const MIN_LOOSE = 4;
+
+  // A macro this user cannot run must not shadow a built-in fallback.
+  const usable = (m) => !!m && m.canExecute !== false;
+
+  function exactMatch(macros, candidates) {
+    for (const name of candidates.map(normalize).filter(Boolean)) {
+      const hit = macros.find((m) => normalize(m.name) === name);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function resolveMacro(id) {
+    const macros = allMacros().filter(usable);
+    const own = CFG.macroNames[id] ?? [];
+
+    const exact = exactMatch(macros, own);
+    if (exact) return exact;
+
+    // Macros another launcher (or the reserved list) claims by exact name are
+    // off limits, and so is a macro whose name holds a longer candidate of
+    // theirs (for example "Opportunity Attacks" is never the Attack tile's
+    // macro).
+    const claimed = new Set();
+    const otherNames = [];
+    const groups = [...Object.entries(CFG.macroNames), ["__reserved", CFG.reservedMacroNames ?? []]];
+    for (const [other, names] of groups) {
+      if (other === id) continue;
+      const hit = exactMatch(macros, names);
+      if (hit) claimed.add(hit.id);
+      otherNames.push(...names.map(normalize).filter((n) => n.length >= MIN_LOOSE));
+    }
+
+    for (const name of own.map(normalize).filter((n) => n.length >= MIN_LOOSE)) {
+      const loose = macros.find((m) => {
+        if (claimed.has(m.id)) return false;
+        const n = normalize(m.name);
+        if (!n.includes(name)) return false;
+        return !otherNames.some((o) => o.length > name.length && n.includes(o));
+      });
+      if (loose) return loose;
+    }
+    return null;
+  }
+
+  // Lookups are cached for one render pass; render() clears the cache.
+  let macroCache = null;
+
+  function launcherMacro(id) {
+    macroCache ??= new Map();
+    if (!macroCache.has(id)) macroCache.set(id, resolveMacro(id));
+    return macroCache.get(id);
+  }
+
+  async function runMacroDoc(macro) {
+    // Never retry after a throw: a failed run may already have posted a roll.
+    // Macro#execute may resolve before the companion finishes (an inner async
+    // IIFE, or a dialog still open), so success only means "started".
+    if (!usable(macro)) throw new Error(`You do not have permission to run "${macro.name}".`);
+    return macro.execute();
+  }
+
+  /* ------------------------- built-in saving throw ------------------------- */
+  // The Save tile must work even when roll-saving-throw.js is not in the world
+  // (never created, renamed, or hidden from players). This is a trimmed copy:
+  // pick an ability, roll it for every controlled token. The standalone macro
+  // remains the full version and is preferred whenever it resolves.
+
+  const ABILITY_KEYS = ["str", "dex", "con", "int", "wis", "cha"];
+
+  function abilityOptions() {
+    const abilities = CONFIG?.DND5E?.abilities ?? {};
+    const keys = Object.keys(abilities);
+    const list = keys.length ? keys : ABILITY_KEYS;
+
+    return list.map((key) => {
+      const entry = abilities[key];
+      const rawName = typeof entry === "string" ? entry : entry?.label ?? entry?.abbreviation ?? key;
+      const rawAbbr = typeof entry === "string" ? key : entry?.abbreviation ?? key;
+      const name = game.i18n?.localize?.(rawName) ?? rawName;
+      const abbr = game.i18n?.localize?.(rawAbbr) ?? rawAbbr;
+      return { key, label: `${name} (${abbr})` };
+    });
+  }
+
+  function pickSave(content) {
+    const DV2 = foundry.applications?.api?.DialogV2;
+
+    if (DV2 && typeof DV2.wait === "function") {
+      return DV2.wait({
+        window: { title: "Roll saving throw" },
+        content,
+        buttons: [
+          {
+            action: "ok",
+            label: "Roll",
+            default: true,
+            // v12 passes the <dialog> element as the third argument, v13+ the
+            // application; the button's own form works on both.
+            callback: (event, button, dialog) => {
+              const root = button?.form ?? dialog?.element ?? dialog;
+              return root?.querySelector?.('select[name="save"]')?.value ?? null;
+            }
+          },
+          { action: "cancel", label: "Cancel", callback: () => null }
+        ],
+        rejectClose: false
+      });
+    }
+
+    return new Promise((resolve) => {
+      new Dialog({
+        title: "Roll saving throw",
+        content,
+        buttons: {
+          ok: {
+            label: "Roll",
+            callback: (root) => {
+              // Classic Dialog hands back a jQuery object, v12+ a plain element.
+              const sel = typeof root?.find === "function"
+                ? root.find('select[name="save"]')[0]
+                : root?.querySelector?.('select[name="save"]');
+              resolve(sel?.value ?? null);
+            }
+          },
+          cancel: { label: "Cancel", callback: () => resolve(null) }
+        },
+        default: "ok",
+        close: () => resolve(null)
+      }).render(true);
+    });
+  }
+
+  async function runBuiltInSave() {
+    const tokens = canvas?.tokens?.controlled ?? [];
+    if (!tokens.length) {
+      return ui.notifications.warn("Select at least one token first.");
+    }
+
+    const actors = [];
+    const seen = new Set();
+    for (const token of tokens) {
+      const actor = token?.actor;
+      if (!actor || seen.has(actor.id)) continue;
+      seen.add(actor.id);
+      actors.push(actor);
+    }
+    if (!actors.length) {
+      return ui.notifications.warn("The selected tokens have no actors.");
+    }
+
+    const options = abilityOptions()
+      .map((o) => `<option value="${esc(o.key)}">${esc(o.label)}</option>`)
+      .join("");
+
+    const content = `
+      <div class="form-group">
+        <label>Saving throw</label>
+        <div class="form-fields"><select name="save">${options}</select></div>
+      </div>`;
+
+    const ability = await pickSave(content);
+    // DialogV2 falls back to the button's action name ("ok") when a callback
+    // yields nothing, so accept known ability keys only.
+    if (!ability || !abilityOptions().some((o) => o.key === ability)) return;
+
+    let rolled = 0;
+    let failed = 0;
+
+    for (const actor of actors) {
+      try {
+        if (typeof actor.rollSavingThrow === "function") {
+          await actor.rollSavingThrow({ ability });
+        } else if (typeof actor.rollAbilitySave === "function") {
+          await actor.rollAbilitySave(ability);
+        } else {
+          failed += 1;
+          continue;
+        }
+        rolled += 1;
+      } catch (err) {
+        console.error("combat-master | built-in saving throw failed:", err);
+        failed += 1;
+      }
+    }
+
+    const tail = failed ? `, ${failed} failed` : "";
+    ui.notifications.info(`Rolled ${ability.toUpperCase()} save for ${rolled} actor(s)${tail}.`);
+  }
+
+  // Launchers that still work without their companion macro.
+  const BUILT_IN = {
+    save: { hint: "Built in", run: runBuiltInSave }
+  };
+
+  /* --------------------------- death saving throws -------------------------- */
+  // Shown while a character is at 0 HP, or still carries marks (for example
+  // after being healed mid-fight, until the marks are cleared). Rolling goes
+  // through the system's own rollDeathSave, so the 5e rules (nat 1 counts as
+  // two failures, nat 20 regains 1 HP, three successes stabilise) and any
+  // module hooks apply. The marks are plain actor data, so every client sees
+  // them through updateActor.
+
+  const DEATH_MAX = 3;
+
+  function deathInfo(actor) {
+    if (!actor) return null;
+    if (!(CFG.deathSaveTypes ?? []).includes(actor.type)) return null;
+
+    const attrs = actor.system?.attributes ?? {};
+    const death = attrs.death;
+    if (!death) return null;
+
+    const clamp = (v) => Math.max(0, Math.min(DEATH_MAX, Number(v) || 0));
+    const success = clamp(death.success);
+    const failure = clamp(death.failure);
+    const hp = Number(attrs.hp?.value);
+    const dying = Number.isFinite(hp) && hp <= 0;
+    if (!dying && !success && !failure) return null;
+
+    return {
+      hp,
+      success,
+      failure,
+      dying,
+      stable: success >= DEATH_MAX,
+      dead: failure >= DEATH_MAX
+    };
+  }
+
+  function deathStateText(info) {
+    if (info.dead) return "Dead";
+    if (info.stable) return "Stable";
+    if (info.dying) return "Dying · 0 HP";
+    return "Conscious";
+  }
+
+  async function rollDeathSave(actor) {
+    if (!actor?.isOwner) return ui.notifications.warn("You do not own this creature.");
+    if (typeof actor.rollDeathSave !== "function") {
+      return ui.notifications.warn("This system version cannot roll death saving throws.");
+    }
+    const info = deathInfo(actor);
+    if (info?.dead) return ui.notifications.warn(`${actor.name} has already failed three death saves.`);
+    if (info?.stable) return ui.notifications.info(`${actor.name} is already stable.`);
+    await actor.rollDeathSave();
+  }
+
+  // Clicking the highest filled mark removes it; any other mark sets the count.
+  async function setDeathMark(actor, kind, count) {
+    if (!actor?.isOwner) return ui.notifications.warn("You do not own this creature.");
+    if (kind !== "success" && kind !== "failure") return;
+    const info = deathInfo(actor);
+    if (!info) return;
+
+    const n = Math.max(0, Math.min(DEATH_MAX, Number(count) || 0));
+    const next = info[kind] === n ? n - 1 : n;
+    await actor.update({ [`system.attributes.death.${kind}`]: next });
+  }
+
+  /* ------------------------------- features ------------------------------- */
+  // Class and species features with limited uses. dnd5e 4.x+ stores uses as
+  // { max, spent, recovery: [{ period }] } with a derived value; 2.x / 3.x
+  // store { value, max, per }. Activation comes from the first activity (4.x+)
+  // or system.activation (2.x / 3.x).
+
+  const FEATURE_SLOTS = ["action", "bonus", "reaction"];
+  const ACTIVATION_LABEL = {
+    action: "Action", bonus: "Bonus", reaction: "Reaction", minute: "Minute", hour: "Hour",
+    day: "Day", special: "Special", legendary: "Legendary", lair: "Lair", mythic: "Mythic",
+    crew: "Crew", none: ""
+  };
+  const PIP_LIMIT = 6;   // more uses than this show a counter instead of pips
+
+  function firstActivity(item) {
+    const acts = item.system?.activities;
+    if (!acts) return null;
+    try {
+      const all = typeof acts.values === "function" ? [...acts.values()] : Object.values(acts);
+      return all[0] ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  function featureActivation(item) {
+    return String(firstActivity(item)?.activation?.type ?? item.system?.activation?.type ?? "");
+  }
+
+  function featureUses(item) {
+    const uses = item?.system?.uses;
+    if (!uses) return null;
+    const max = Number(uses.max);
+    if (!Number.isFinite(max) || max <= 0) return null;
+
+    let value = Number(uses.value);
+    if (!Number.isFinite(value)) value = max - (Number(uses.spent) || 0);
+    value = Math.max(0, Math.min(max, Math.round(value)));
+
+    const period = uses.recovery?.[0]?.period ?? uses.per ?? "";
+    return { value, max, period };
+  }
+
+  function periodLabel(period) {
+    if (!period) return "";
+    const entry = CONFIG?.DND5E?.limitedUsePeriods?.[period];
+    const raw = typeof entry === "string" ? entry : entry?.label ?? period;
+    const text = game.i18n?.localize?.(raw) ?? raw;
+    return period === "charges" ? "" : text;
+  }
+
+  function featureList(actor) {
+    if (!actor?.items) return [];
+    const types = CFG.featureTypes ?? ["feat"];
+    const order = (a) => {
+      const i = FEATURE_SLOTS.indexOf(a);
+      return i === -1 ? FEATURE_SLOTS.length : i;
+    };
+
+    return actor.items
+      .filter((item) => types.includes(item.type))
+      .map((item) => ({ item, uses: featureUses(item), activation: featureActivation(item) }))
+      .filter((f) => f.uses || (CFG.featureFilter === "active" && FEATURE_SLOTS.includes(f.activation)))
+      .sort((a, b) => order(a.activation) - order(b.activation) || a.item.name.localeCompare(b.item.name));
+  }
+
+  async function useFeature(entry, itemId) {
+    const actor = entry.actor;
+    const item = actor.items?.get?.(itemId);
+    if (!item) return ui.notifications.warn("That feature no longer exists.");
+    if (!actor.isOwner) return ui.notifications.warn("You do not own this creature.");
+
+    const uses = featureUses(item);
+    if (uses && uses.value <= 0) {
+      const when = periodLabel(uses.period);
+      return ui.notifications.warn(`${item.name} has no uses left${when ? ` (recovers: ${when})` : ""}.`);
+    }
+
+    // Templates and self-targeted healing follow the window's token.
+    await selectActiveToken(entry);
+
+    let result;
+    if (typeof item.use === "function") result = await item.use();
+    else if (typeof item.roll === "function") result = await item.roll();
+    else return ui.notifications.warn("This system version cannot use items from here.");
+
+    // A cancelled usage dialog resolves to nothing: keep the slot free.
+    if (!result) return;
+
+    const slot = featureActivation(item);
+    if (CFG.autoMarkSlots && FEATURE_SLOTS.includes(slot)) {
+      getState(entry.key)[slot] = true;
+    }
+  }
+
+  // Spell slots live on the actor: system.spells.spell1..spell9 and .pact,
+  // each { value, max } with max already derived from class levels. Same
+  // layout on dnd5e 2.x - 5.x.
+  const ORDINAL = ["", "1st", "2nd", "3rd", "4th", "5th", "6th", "7th", "8th", "9th"];
+
+  function spellSlots(actor) {
+    const spells = actor?.system?.spells;
+    if (!spells) return [];
+    const out = [];
+    const read = (key, label) => {
+      const s = spells[key];
+      const max = Number(s?.max);
+      if (!Number.isFinite(max) || max <= 0) return;
+      const value = Math.max(0, Math.min(max, Math.round(Number(s.value) || 0)));
+      out.push({ key, label, value, max });
+    };
+    for (let lvl = 1; lvl <= 9; lvl++) read(`spell${lvl}`, ORDINAL[lvl]);
+    const pactLevel = Number(spells.pact?.level);
+    read("pact", Number.isFinite(pactLevel) && pactLevel > 0 ? `Pact (${ORDINAL[pactLevel] ?? pactLevel})` : "Pact");
+    return out;
+  }
+
+  async function setSpellSlots(actor, key, value) {
+    if (!actor?.isOwner) return ui.notifications.warn("You do not own this creature.");
+    const slot = spellSlots(actor).find((s) => s.key === key);
+    if (!slot) return;
+    const v = Math.max(0, Math.min(slot.max, Math.round(Number(value) || 0)));
+    await actor.update({ [`system.spells.${key}.value`]: v });
+  }
+
+  async function setFeatureUses(actor, itemId, value) {
+    if (!actor?.isOwner) return ui.notifications.warn("You do not own this creature.");
+    const item = actor.items?.get?.(itemId);
+    const uses = featureUses(item);
+    if (!uses) return;
+
+    const v = Math.max(0, Math.min(uses.max, Math.round(Number(value) || 0)));
+    // 4.x+ stores spent uses; older versions store the remaining value.
+    const spentModel = item._source?.system?.uses?.spent !== undefined;
+    await item.update(spentModel
+      ? { "system.uses.spent": uses.max - v }
+      : { "system.uses.value": v });
+  }
+
+  async function clearDeathMarks(actor) {
+    if (!actor?.isOwner) return ui.notifications.warn("You do not own this creature.");
+    await actor.update({
+      "system.attributes.death.success": 0,
+      "system.attributes.death.failure": 0
+    });
+  }
+
+  /* ------------------------------- styles --------------------------------- */
+
+  const style = `
+    .wpn-cm {
+      --cm-action: #1a7f37;
+      --cm-bonus: #94660d;
+      --cm-reaction: #2c5f9e;
+      --cm-move: #7a5c2e;
+      display: flex; flex-direction: column; gap: 12px;
+      padding: 2px 2px 4px;
+      line-height: 1.35;
+    }
+
+    .wpn-cm-head {
+      display: flex; align-items: center; gap: 12px;
+      padding-bottom: 10px; border-bottom: 1px solid rgba(0, 0, 0, .12);
+    }
+    .wpn-cm-portrait {
+      width: 44px; height: 44px; flex: 0 0 44px; object-fit: cover;
+      border: 1px solid rgba(0, 0, 0, .2); border-radius: 6px;
+      background: rgba(0, 0, 0, .05);
+    }
+    .wpn-cm-name { font-size: 1.05em; font-weight: 700; line-height: 1.2; }
+    .wpn-cm-sub {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+      font-size: .8em; opacity: .72;
+    }
+    .wpn-cm-badge {
+      padding: 0 6px; border-radius: 999px; opacity: 1;
+      background: rgba(26, 127, 55, .14); color: #1a7f37; font-weight: 700;
+    }
+
+    .wpn-cm-slots { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+    .wpn-cm-slot {
+      display: flex; flex-direction: column; align-items: center; gap: 4px;
+      height: auto; min-height: 0; padding: 10px 6px;
+      font-family: inherit; font-size: inherit; color: inherit; cursor: pointer;
+      background: rgba(0, 0, 0, .04);
+      border: 1px solid rgba(0, 0, 0, .16); border-radius: 6px;
+      transition: background .1s ease, border-color .1s ease, opacity .1s ease;
+    }
+    .wpn-cm-slot:hover { background: rgba(0, 0, 0, .07); border-color: rgba(0, 0, 0, .24); }
+    .wpn-cm-slot:focus-visible { outline: 2px solid #7a5c2e; outline-offset: -2px; }
+    .wpn-cm-slot i { font-size: 1.2em; color: var(--slot); }
+    .wpn-cm-slot-name {
+      font-size: .78em; font-weight: 700;
+      text-transform: uppercase; letter-spacing: .05em;
+    }
+    .wpn-cm-slot-state { font-size: .74em; opacity: .6; }
+    .wpn-cm-slot.is-used { opacity: .5; border-style: dashed; background: transparent; }
+    .wpn-cm-slot.is-used .wpn-cm-slot-name { text-decoration: line-through; }
+    .wpn-cm-slot.is-used .wpn-cm-slot-state { opacity: .9; }
+    .wpn-cm-action { --slot: var(--cm-action); }
+    .wpn-cm-bonus { --slot: var(--cm-bonus); }
+    .wpn-cm-reaction { --slot: var(--cm-reaction); }
+
+    .wpn-cm-free {
+      display: flex; align-items: center; gap: 8px; width: 100%;
+      height: auto; min-height: 0; padding: 8px 10px;
+      font-family: inherit; font-size: .88em; color: inherit; text-align: left; cursor: pointer;
+      background: rgba(0, 0, 0, .03);
+      border: 1px solid rgba(0, 0, 0, .14); border-radius: 5px;
+    }
+    .wpn-cm-free:hover { background: rgba(0, 0, 0, .06); }
+    .wpn-cm-free:focus-visible { outline: 2px solid #7a5c2e; outline-offset: -2px; }
+    .wpn-cm-free-state { margin-left: auto; font-size: .85em; opacity: .6; }
+    .wpn-cm-free.is-used { opacity: .55; }
+    .wpn-cm-free.is-used .wpn-cm-free-label { text-decoration: line-through; }
+
+    .wpn-cm-move {
+      padding: 10px 12px; background: rgba(0, 0, 0, .03);
+      border: 1px solid rgba(0, 0, 0, .14); border-radius: 5px;
+    }
+    .wpn-cm-move-head {
+      display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+    }
+    .wpn-cm-move-title {
+      font-size: .72em; font-weight: 700;
+      text-transform: uppercase; letter-spacing: .05em; opacity: .65;
+    }
+    .wpn-cm-move-value { font-weight: 700; font-variant-numeric: tabular-nums; }
+    .wpn-cm-move.is-over .wpn-cm-move-value { color: #b42318; }
+    .wpn-cm-bar {
+      height: 9px; margin: 8px 0 8px;
+      border-radius: 999px; background: rgba(0, 0, 0, .1); overflow: hidden;
+    }
+    .wpn-cm-bar span {
+      display: block; height: 100%; border-radius: 999px;
+      background: var(--cm-move); transition: width .15s ease;
+    }
+    .wpn-cm-bar.is-over span { background: #b42318; }
+    .wpn-cm-move-foot {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      font-size: .86em;
+    }
+    .wpn-cm-move-left { opacity: .7; }
+    .wpn-cm-adjust { display: flex; gap: 6px; }
+    .wpn-cm-adjust button {
+      height: auto; min-height: 24px; padding: 2px 8px;
+      font-family: inherit; font-size: 11px; font-weight: 600; line-height: 1.2; color: inherit; cursor: pointer;
+      background: rgba(0, 0, 0, .06);
+      border: 1px solid rgba(0, 0, 0, .16); border-radius: 3px;
+    }
+    .wpn-cm-adjust button:hover { background: rgba(0, 0, 0, .1); }
+    .wpn-cm-adjust button.is-on {
+      background: rgba(122, 92, 46, .22); border-color: rgba(122, 92, 46, .5);
+    }
+    .wpn-cm-adjust button:focus-visible { outline: 2px solid #7a5c2e; outline-offset: -2px; }
+
+    .wpn-cm-death {
+      --death: #b42318;
+      padding: 10px 12px; background: rgba(180, 35, 24, .06);
+      border: 1px solid rgba(180, 35, 24, .35); border-radius: 5px;
+    }
+    .wpn-cm-death.is-stable { --death: #1a7f37; background: rgba(26, 127, 55, .06); border-color: rgba(26, 127, 55, .35); }
+    .wpn-cm-death.is-dead { background: rgba(0, 0, 0, .08); border-color: rgba(0, 0, 0, .3); }
+    .wpn-cm-death-head {
+      display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+    }
+    .wpn-cm-death-title {
+      font-size: .72em; font-weight: 700;
+      text-transform: uppercase; letter-spacing: .05em; opacity: .65;
+    }
+    .wpn-cm-death-state { font-weight: 700; color: var(--death); }
+    .wpn-cm-death.is-dead .wpn-cm-death-state { color: inherit; }
+    .wpn-cm-death-rows { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 8px 0 10px; }
+    .wpn-cm-death-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: .86em; }
+    .wpn-cm-pips { display: flex; gap: 4px; }
+    .wpn-cm-pip {
+      width: 24px; height: 24px; min-height: 0; padding: 0; margin: 0;
+      display: flex; align-items: center; justify-content: center;
+      font-size: 14px; line-height: 1; color: inherit; cursor: pointer;
+      background: transparent; border: 1px solid transparent; border-radius: 50%;
+    }
+    .wpn-cm-pip:hover:not(:disabled) { background: rgba(0, 0, 0, .07); }
+    .wpn-cm-pip:focus-visible { outline: 2px solid #7a5c2e; outline-offset: -2px; }
+    .wpn-cm-pip:disabled { cursor: default; }
+    .wpn-cm-pip i { margin: 0; opacity: .45; }
+    .wpn-cm-pip.is-on i { opacity: 1; }
+    .wpn-cm-pip.is-success.is-on i { color: #1a7f37; }
+    .wpn-cm-pip.is-failure.is-on i { color: #b42318; }
+    .wpn-cm-death-foot { display: flex; gap: 8px; }
+    .wpn-cm-death-foot button {
+      display: flex; align-items: center; justify-content: center; gap: 5px;
+      height: auto; min-height: 28px; padding: 4px 10px; margin: 0;
+      font-family: inherit; font-size: .86em; line-height: 1.2; color: inherit; cursor: pointer;
+      background: rgba(0, 0, 0, .05);
+      border: 1px solid rgba(0, 0, 0, .16); border-radius: 4px;
+    }
+    .wpn-cm-death-foot button:hover:not(:disabled) { background: rgba(0, 0, 0, .09); }
+    .wpn-cm-death-foot button:focus-visible { outline: 2px solid #7a5c2e; outline-offset: -2px; }
+    .wpn-cm-death-foot button:disabled { opacity: .5; cursor: default; }
+    .wpn-cm-death-foot button.is-primary {
+      flex: 1 1 auto; font-weight: 700;
+      background: rgba(180, 35, 24, .12); border-color: rgba(180, 35, 24, .4);
+    }
+    .wpn-cm-death-foot button.is-primary:hover:not(:disabled) { background: rgba(180, 35, 24, .2); }
+
+    .wpn-cm-grid {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 10px;
+      align-items: stretch;
+    }
+    .wpn-cm-launch {
+      display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 3px 10px;
+      align-items: center; width: 100%; box-sizing: border-box;
+      height: auto; min-height: 52px; padding: 9px 12px;
+      font-family: inherit; font-size: inherit; text-align: left;
+      color: inherit; cursor: pointer;
+      background: rgba(0, 0, 0, .04);
+      border: 1px solid rgba(0, 0, 0, .16); border-radius: 6px;
+      transition: background .1s ease, border-color .1s ease;
+    }
+    .wpn-cm-launch:hover { background: rgba(0, 0, 0, .075); border-color: rgba(0, 0, 0, .24); }
+    .wpn-cm-launch:focus-visible { outline: 2px solid #7a5c2e; outline-offset: -2px; }
+    .wpn-cm-launch i { grid-row: 1 / span 2; font-size: 1.15em; color: #7a5c2e; text-align: center; }
+    .wpn-cm-launch-label { font-weight: 700; font-size: .94em; }
+    .wpn-cm-launch-hint {
+      font-size: .76em; opacity: .65;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .wpn-cm-launch.is-busy { opacity: .6; pointer-events: none; }
+    .wpn-cm-launch.is-blocked { opacity: .55; }
+    .wpn-cm-launch.is-unavailable,
+    .wpn-cm-launch.is-unavailable:hover {
+      opacity: .45; cursor: default; filter: grayscale(1);
+      background: rgba(0, 0, 0, .02); border-color: rgba(0, 0, 0, .12);
+    }
+    .wpn-cm-launch.is-missing { border-style: dashed; }
+    .wpn-cm-launch.is-missing i { color: #b42318; }
+    .wpn-cm-launch.is-built-in { border-style: dotted; }
+    .wpn-cm-launch.is-built-in i { color: var(--cm-reaction); }
+    .wpn-cm-launch.is-wide { grid-column: 1 / -1; }
+
+    .wpn-cm-status {
+      margin: 0; padding: 7px 10px; border-radius: 5px;
+      font-size: .82em; background: rgba(0, 0, 0, .04);
+    }
+    .wpn-cm-status.is-bad { color: #b42318; background: rgba(180, 35, 24, .08); }
+
+    .wpn-cm-foot { display: flex; flex-direction: column; gap: 8px; padding-top: 4px; }
+    .wpn-cm-foot-row { display: flex; align-items: stretch; gap: 8px; }
+    .wpn-cm-foot-row button {
+      flex: 1 1 0; display: flex; align-items: center; justify-content: center; gap: 5px;
+      height: auto; min-height: 32px; padding: 6px 10px; min-width: 0;
+      font-family: inherit; font-size: .86em; line-height: 1.2; color: inherit; cursor: pointer;
+      background: rgba(0, 0, 0, .05);
+      border: 1px solid rgba(0, 0, 0, .16); border-radius: 4px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .wpn-cm-foot-row button:hover { background: rgba(0, 0, 0, .09); }
+    .wpn-cm-foot-row button:focus-visible { outline: 2px solid #7a5c2e; outline-offset: -2px; }
+    .wpn-cm-foot-row button.is-primary {
+      font-weight: 700;
+      background: rgba(122, 92, 46, .16);
+      border-color: rgba(122, 92, 46, .45);
+    }
+    .wpn-cm-foot-row button.is-primary:hover { background: rgba(122, 92, 46, .26); }
+    .wpn-cm-foot-row button:disabled { opacity: .5; cursor: default; }
+    .wpn-cm-foot-row button.is-icon {
+      flex: 0 0 42px; width: 42px; padding: 6px 0;
+    }
+    .wpn-cm-foot-row button.is-icon i { margin: 0; }
+
+    .wpn-cm-empty { margin: 4px 0; text-align: center; font-size: .9em; opacity: .7; }
+
+    .wpn-cm-feats {
+      display: flex; flex-direction: column; gap: 7px;
+      padding: 10px 12px; background: rgba(0, 0, 0, .03);
+      border: 1px solid rgba(0, 0, 0, .14); border-radius: 5px;
+    }
+    .wpn-cm-feats-head {
+      display: flex; align-items: center; gap: 5px;
+      font-size: .72em; font-weight: 700;
+      text-transform: uppercase; letter-spacing: .05em; opacity: .65;
+    }
+    .wpn-cm-feats-list { display: flex; flex-direction: column; gap: 5px; max-height: 240px; overflow-y: auto; }
+    .wpn-cm-feat {
+      display: flex; align-items: center; gap: 9px;
+      padding: 5px 8px 5px 6px; border-radius: 4px; background: rgba(0, 0, 0, .04);
+    }
+    .wpn-cm-feat.is-empty { opacity: .55; }
+    .wpn-cm-feat-img {
+      width: 28px; height: 28px; flex: 0 0 28px; object-fit: cover;
+      border: 1px solid rgba(0, 0, 0, .18); border-radius: 4px; background: rgba(0, 0, 0, .05);
+    }
+    .wpn-cm-feat-text { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; line-height: 1.2; }
+    .wpn-cm-feat-name { font-weight: 700; font-size: .9em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .wpn-cm-feat-sub { font-size: .75em; opacity: .7; }
+    .wpn-cm-feat-sub .is-spent { color: #b42318; opacity: 1; }
+    .wpn-cm-feat-uses { display: flex; align-items: center; gap: 3px; flex: 0 0 auto; }
+    .wpn-cm-feat-count { min-width: 34px; text-align: center; font-weight: 700; font-size: .86em; font-variant-numeric: tabular-nums; }
+    .wpn-cm-feat .wpn-cm-pip { width: 20px; height: 20px; font-size: 12px; }
+    .wpn-cm-feat .wpn-cm-pip.is-on i { color: #2c5f9e; }
+    .wpn-cm-feats button.wpn-cm-mini {
+      flex: 0 0 auto; height: auto; min-height: 22px; padding: 1px 7px; margin: 0; width: auto;
+      font-family: inherit; font-size: 11px; line-height: 1.2; color: inherit; cursor: pointer;
+      background: rgba(0, 0, 0, .06); border: 1px solid rgba(0, 0, 0, .16); border-radius: 3px;
+    }
+    .wpn-cm-feats button.wpn-cm-mini:hover:not(:disabled) { background: rgba(0, 0, 0, .1); }
+    .wpn-cm-feats button.wpn-cm-mini:focus-visible { outline: 2px solid #7a5c2e; outline-offset: -2px; }
+    .wpn-cm-feats button.wpn-cm-mini:disabled { opacity: .5; cursor: default; }
+    .wpn-cm-slotgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 10px; }
+    .wpn-cm-slotlvl {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 4px 8px; border-radius: 4px; background: rgba(0, 0, 0, .04);
+    }
+    .wpn-cm-slotlvl.is-empty { opacity: .55; }
+    .wpn-cm-slotlvl.is-pact { grid-column: 1 / -1; }
+    .wpn-cm-slotlvl-label { font-weight: 700; font-size: .82em; white-space: nowrap; }
+    .wpn-cm-slotlvl .wpn-cm-pip { width: 18px; height: 18px; font-size: 11px; }
+    .wpn-cm-slotlvl .wpn-cm-pip.is-on i { color: #6b3fa0; }
+    .wpn-cm-feats-list + .wpn-cm-feats-head { margin-top: 8px; }
+    .wpn-cm-feats button.wpn-cm-use {
+      font-weight: 700; padding: 2px 10px; min-height: 26px;
+      background: rgba(44, 95, 158, .12); border-color: rgba(44, 95, 158, .4);
+    }
+    .wpn-cm-feats button.wpn-cm-use:hover:not(:disabled) { background: rgba(44, 95, 158, .22); }
+    .wpn-cm-feats button.wpn-cm-use.is-slot-used { background: rgba(148, 102, 13, .12); border-color: rgba(148, 102, 13, .45); }
+
+    .wpn-cm-targets {
+      display: flex; flex-direction: column; gap: 7px;
+      padding: 10px 12px; background: rgba(0, 0, 0, .03);
+      border: 1px solid rgba(0, 0, 0, .14); border-radius: 5px;
+    }
+    .wpn-cm-targets-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .wpn-cm-targets-title {
+      display: flex; align-items: center; gap: 5px;
+      font-size: .72em; font-weight: 700;
+      text-transform: uppercase; letter-spacing: .05em; opacity: .65;
+    }
+    .wpn-cm-targets-none { margin: 0; font-size: .84em; opacity: .65; }
+    .wpn-cm-target {
+      --disp: rgba(0, 0, 0, .3);
+      display: flex; align-items: center; gap: 9px;
+      padding: 6px 8px 6px 10px; border-radius: 4px;
+      background: rgba(0, 0, 0, .04); box-shadow: inset 3px 0 0 var(--disp);
+    }
+    .wpn-cm-target.is-hostile { --disp: #b42318; }
+    .wpn-cm-target.is-friendly { --disp: #1a7f37; }
+    .wpn-cm-target.is-neutral { --disp: #94660d; }
+    .wpn-cm-target-main {
+      display: flex; align-items: center; gap: 9px; flex: 1 1 auto; min-width: 0;
+      height: auto; min-height: 0; padding: 0; margin: 0;
+      font-family: inherit; font-size: inherit; color: inherit; text-align: left; cursor: pointer;
+      background: transparent; border: 0;
+    }
+    .wpn-cm-target-main:focus-visible { outline: 2px solid #7a5c2e; outline-offset: 1px; }
+    .wpn-cm-target-img {
+      width: 28px; height: 28px; flex: 0 0 28px; object-fit: cover;
+      border: 1px solid rgba(0, 0, 0, .18); border-radius: 4px; background: rgba(0, 0, 0, .05);
+    }
+    .wpn-cm-target-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.2; }
+    .wpn-cm-target-name { font-weight: 700; font-size: .92em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .wpn-cm-target-sub { font-size: .76em; opacity: .7; }
+    .wpn-cm-hpbar {
+      display: block; width: 100%; min-width: 80px; height: 6px; margin-top: 3px;
+      border-radius: 999px; background: rgba(0, 0, 0, .14); overflow: hidden;
+    }
+    .wpn-cm-hpbar span { display: block; height: 100%; border-radius: 999px; transition: width .2s ease; }
+    .wpn-cm-hpbar.is-high span { background: #1a7f37; }
+    .wpn-cm-hpbar.is-mid span { background: #94660d; }
+    .wpn-cm-hpbar.is-low span { background: #b42318; }
+    .wpn-cm-hpbar.is-down span { background: #6b6b6b; }
+    .wpn-cm-target-dist { font-weight: 700; font-size: .88em; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .wpn-cm-targets button.wpn-cm-mini {
+      flex: 0 0 auto; height: auto; min-height: 22px; padding: 1px 7px; margin: 0; width: auto;
+      font-family: inherit; font-size: 11px; line-height: 1.2; color: inherit; cursor: pointer;
+      background: rgba(0, 0, 0, .06); border: 1px solid rgba(0, 0, 0, .16); border-radius: 3px;
+    }
+    .wpn-cm-targets button.wpn-cm-mini:hover { background: rgba(0, 0, 0, .1); }
+    .wpn-cm-targets button.wpn-cm-mini:focus-visible { outline: 2px solid #7a5c2e; outline-offset: -2px; }
+    .wpn-cm-targets button.wpn-cm-mini i { margin: 0; }
+
+    .wpn-cm-diag { display: flex; flex-direction: column; gap: 5px; font-size: .85em; }
+    .wpn-cm-diag-row {
+      display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+      padding: 6px 10px; border-radius: 4px; background: rgba(0, 0, 0, .04);
+    }
+    .wpn-cm-diag-row strong { font-weight: 700; }
+    .wpn-cm-diag-row span { opacity: .7; font-variant-numeric: tabular-nums; }
+    .wpn-cm-diag-row.is-missing { background: rgba(180, 35, 24, .08); }
+    .wpn-cm-diag-row.is-missing span { color: #b42318; opacity: 1; }
+  `;
+
+  /* ------------------------------ chat card ------------------------------- */
+
+  const chatStyle = `
+    .wpn-at-chat {
+      position: relative; padding: 8px 10px 9px 13px;
+      border: 1px solid rgba(0, 0, 0, .14); border-radius: 6px;
+      background: rgba(255, 255, 255, .28); line-height: 1.35;
+    }
+    .wpn-at-chat::before {
+      content: ""; position: absolute; top: 0; bottom: 0; left: 0; width: 4px;
+      background: #7a5c2e; border-radius: 6px 0 0 6px;
+    }
+    .wpn-at-chat-head { display: flex; align-items: center; gap: 8px; }
+    .wpn-at-chat-icon {
+      width: 30px; height: 30px; flex: 0 0 30px; object-fit: cover;
+      border: 1px solid rgba(0, 0, 0, .18); border-radius: 4px;
+      background: rgba(0, 0, 0, .05);
+    }
+    .wpn-at-chat-title { display: flex; flex-direction: column; flex: 1 1 auto; min-width: 0; }
+    .wpn-at-chat-title strong { font-size: 1.02em; }
+    .wpn-at-chat-sub { font-size: .8em; opacity: .7; }
+    .wpn-at-chat-rows {
+      display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin-top: 8px;
+    }
+    .wpn-at-chat-row {
+      display: flex; align-items: center; gap: 5px;
+      padding: 3px 6px; border-radius: 4px;
+      background: rgba(0, 0, 0, .05); font-size: .84em;
+    }
+    .wpn-at-chat-row i { width: 14px; text-align: center; opacity: .8; }
+    .wpn-at-chat-row strong { margin-left: auto; font-size: .9em; }
+    .wpn-at-chat-row.is-used { opacity: .55; }
+    .wpn-at-chat-row.is-used span { text-decoration: line-through; }
+    .wpn-at-chat-row.wpn-at-chat-wide { grid-column: 1 / -1; }
+    .wpn-at-chat-move {
+      display: flex; justify-content: space-between; gap: 8px;
+      margin-top: 7px; padding-top: 6px;
+      border-top: 1px solid rgba(0, 0, 0, .12); font-size: .86em;
+    }
+    .wpn-at-chat-move strong { font-variant-numeric: tabular-nums; }
+    .wpn-at-chat-move.is-over { color: #b42318; }
+    .wpn-at-chat-death {
+      display: flex; justify-content: space-between; gap: 8px;
+      margin-top: 7px; padding: 4px 6px; border-radius: 4px;
+      background: rgba(180, 35, 24, .08); font-size: .86em;
+    }
+    .wpn-at-chat-death strong { font-variant-numeric: tabular-nums; }
+  `;
+
+  function chatContent(entry) {
+    const { actor, key } = entry;
+    const st = getState(key);
+    const mv = movementFor(actor, st);
+    const moved = Math.round(st.moved);
+    const over = moved > mv.max;
+
+    const rows = SLOTS.map((s) => {
+      const used = !!st[s.id];
+      return `
+        <div class="wpn-at-chat-row${used ? " is-used" : ""}">
+          <i class="fa-solid ${s.icon}" aria-hidden="true"></i>
+          <span>${s.label}</span>
+          <strong>${used ? "Used" : "Ready"}</strong>
+        </div>`;
+    }).join("");
+
+    const freeRow = `
+      <div class="wpn-at-chat-row wpn-at-chat-wide${st.free ? " is-used" : ""}">
+        <i class="${st.free ? "fa-solid fa-square-check" : "fa-regular fa-square"}" aria-hidden="true"></i>
+        <span>Free object interaction</span>
+        <strong>${st.free ? "Used" : "Ready"}</strong>
+      </div>`;
+
+    const death = deathInfo(actor);
+    const deathRow = death
+      ? `
+        <div class="wpn-at-chat-death">
+          <span>Death saves · ${esc(deathStateText(death))}</span>
+          <strong>${death.success} ✓ / ${death.failure} ✗</strong>
+        </div>`
+      : "";
+
+    // Chat is public: names follow the public rules, and no HP or AC.
+    const targets = currentTargets();
+    const targetRow = targets.length
+      ? `
+        <div class="wpn-at-chat-move">
+          <span>Target</span>
+          <strong>${targets.map((t) => {
+            const dist = targetDistanceText(entry, t);
+            return esc(tokenLabel(t, true) + (dist ? ` (${dist})` : ""));
+          }).join(", ")}</strong>
+        </div>`
+      : "";
+
+    return `
+      <style>${chatStyle}</style>
+      <div class="wpn-at-chat">
+        <div class="wpn-at-chat-head">
+          <img class="wpn-at-chat-icon" src="${esc(actor.img || "icons/svg/mystery-man.svg")}" alt="" />
+          <div class="wpn-at-chat-title">
+            <strong>${esc(actor.name)}</strong>
+            <span class="wpn-at-chat-sub">Combat · ${esc(combatLine(actor, true))}</span>
+          </div>
+        </div>
+        ${deathRow}
+        <div class="wpn-at-chat-rows">${rows}${freeRow}</div>
+        <div class="wpn-at-chat-move${over ? " is-over" : ""}">
+          <span>Movement</span>
+          <strong>${moved} / ${mv.max} ${esc(mv.units)}${mv.dash ? " (dash)" : ""}${over ? " (over budget)" : ""}</strong>
+        </div>
+        ${targetRow}
+      </div>`;
+  }
+
+  // v14 replaced roll modes with message visibility modes:
+  // ChatMessage.applyMode(data) applies the user's current mode by itself.
+  // v11-v13 use ChatMessage.applyRollMode(data, core.rollMode).
+  function applyMessageMode(base) {
+    if (typeof ChatMessage.applyMode === "function") return ChatMessage.applyMode(base);
+    if (typeof ChatMessage.applyRollMode !== "function") return base;
+
+    let mode = "publicroll";
+    try {
+      mode = game.settings.get("core", "rollMode") || "publicroll";
+    } catch {
+      /* setting renamed or missing: post publicly */
+    }
+    return ChatMessage.applyRollMode(base, mode);
+  }
+
+  async function postSummary(entry) {
+    const base = {
+      speaker: ChatMessage.getSpeaker({ actor: entry.actor }),
+      content: chatContent(entry)
+    };
+    await ChatMessage.create(applyMessageMode(base));
+  }
+
+  /* ------------------------------- content -------------------------------- */
+
+  function slotsMarkup(entry) {
+    const st = getState(entry.key);
+    return SLOTS.map((s) => {
+      const used = !!st[s.id];
+      return `
+        <button type="button" class="wpn-cm-slot ${s.cls}${used ? " is-used" : ""}"
+                data-cm-action="toggle" data-slot="${s.id}"
+                aria-pressed="${used}" title="${used ? "Mark" : "Use"} ${s.label.toLowerCase()}">
+          <i class="fa-solid ${s.icon}" aria-hidden="true"></i>
+          <span class="wpn-cm-slot-name">${s.label}</span>
+          <span class="wpn-cm-slot-state">${used ? "Used" : "Ready"}</span>
+        </button>`;
+    }).join("");
+  }
+
+  function movementMarkup(entry) {
+    const st = getState(entry.key);
+    const mv = movementFor(entry.actor, st);
+    const { step, units: stepUnits } = gridStep();
+    const moved = Math.round(st.moved);
+    const over = moved > mv.max;
+    const pct = mv.max > 0 ? Math.min(100, (moved / mv.max) * 100) : 0;
+    const left = Math.max(0, mv.max - moved);
+    const modeText = mv.mode !== "walk" ? ` · ${mv.mode}` : "";
+
+    return `
+      <div class="wpn-cm-move${over ? " is-over" : ""}">
+        <div class="wpn-cm-move-head">
+          <span class="wpn-cm-move-title">Movement${esc(modeText)}</span>
+          <span class="wpn-cm-move-value">${moved} / ${mv.max} ${esc(mv.units)}</span>
+        </div>
+        <div class="wpn-cm-bar${over ? " is-over" : ""}"><span style="width:${pct}%"></span></div>
+        <div class="wpn-cm-move-foot">
+          <span class="wpn-cm-move-left">${over
+            ? `Over by ${moved - mv.max} ${esc(mv.units)}`
+            : `${left} ${esc(mv.units)} left`}</span>
+          <span class="wpn-cm-adjust">
+            <button type="button" class="${mv.dash ? "is-on" : ""}" data-cm-action="toggle" data-slot="dash"
+                    aria-pressed="${mv.dash}" title="Dash: double the movement budget">Dash</button>
+            <button type="button" data-cm-action="move" data-delta="${-step}"
+                    title="Undo ${esc(step)} ${esc(stepUnits)} of movement">−${esc(step)} ${esc(stepUnits)}</button>
+            <button type="button" data-cm-action="move" data-delta="${step}"
+                    title="Use ${esc(step)} ${esc(stepUnits)} of movement">+${esc(step)} ${esc(stepUnits)}</button>
+          </span>
+        </div>
+      </div>`;
+  }
+
+  function targetsMarkup(entry) {
+    const targets = currentTargets();
+
+    const rows = targets.map((t) => {
+      const disp = dispositionOf(t);
+      const dist = targetDistanceText(entry, t);
+      const sub = [disp.text, targetStats(t)].filter(Boolean).join(" · ");
+      const name = tokenLabel(t);
+      const health = targetHealth(t);
+      const bar = health
+        ? `<span class="wpn-cm-hpbar ${health.cls}" role="img" aria-label="Health: ${health.text}" title="Health: ${health.text}">
+             <span style="width:${health.pct}%"></span>
+           </span>`
+        : "";
+      return `
+        <div class="wpn-cm-target ${disp.cls}">
+          <button type="button" class="wpn-cm-target-main" data-cm-action="panTarget" data-slot="${esc(t.id)}"
+                  title="Pan to ${esc(name)}">
+            <img class="wpn-cm-target-img" src="${esc(t.document.texture?.src || t.document.img || "icons/svg/mystery-man.svg")}" alt="" />
+            <span class="wpn-cm-target-text">
+              <span class="wpn-cm-target-name">${esc(name)}</span>
+              ${sub ? `<span class="wpn-cm-target-sub">${esc(sub)}</span>` : ""}
+              ${bar}
+            </span>
+          </button>
+          ${dist ? `<span class="wpn-cm-target-dist" title="Distance from ${esc(entry.actor.name)}">${esc(dist)}</span>` : ""}
+          <button type="button" class="wpn-cm-mini" data-cm-action="untarget" data-slot="${esc(t.id)}"
+                  title="Stop targeting ${esc(name)}">
+            <i class="fa-solid fa-xmark" aria-hidden="true"></i>
+          </button>
+        </div>`;
+    }).join("");
+
+    const clear = targets.length > 1
+      ? `<button type="button" class="wpn-cm-mini" data-cm-action="clearTargets" title="Clear all targets">Clear</button>`
+      : "";
+
+    return `
+      <div class="wpn-cm-targets">
+        <div class="wpn-cm-targets-head">
+          <span class="wpn-cm-targets-title">
+            <i class="fa-solid fa-crosshairs" aria-hidden="true"></i>
+            ${targets.length > 1 ? `Targets (${targets.length})` : "Target"}
+          </span>
+          ${clear}
+        </div>
+        ${rows || `<p class="wpn-cm-targets-none">No target. Use the Target tile, or press T over a token.</p>`}
+      </div>`;
+  }
+
+  function slotsTrackerMarkup(entry) {
+    const slots = spellSlots(entry.actor);
+    if (!slots.length) return "";
+    const owned = entry.actor.isOwner === true;
+
+    const chips = slots.map((s) => {
+      const key = esc(s.key);
+      let uses;
+      if (s.max <= PIP_LIMIT) {
+        uses = Array.from({ length: s.max }, (_, i) => {
+          const n = i + 1;
+          const on = n <= s.value;
+          return `<button type="button" class="wpn-cm-pip${on ? " is-on" : ""}"
+                    data-cm-action="slotUses" data-slot="${key}:${n}" aria-pressed="${on}"
+                    title="${esc(s.label)} slot ${n}: ${on ? "available" : "spent"}"${owned ? "" : " disabled"}>
+            <i class="${on ? "fa-solid fa-circle" : "fa-regular fa-circle"}" aria-hidden="true"></i>
+          </button>`;
+        }).join("");
+      } else {
+        uses = `
+          <button type="button" class="wpn-cm-mini" data-cm-action="slotUses" data-slot="${key}:${s.value - 1}"
+                  title="Spend a ${esc(s.label)} slot"${owned && s.value > 0 ? "" : " disabled"}>−</button>
+          <span class="wpn-cm-feat-count">${s.value}/${s.max}</span>
+          <button type="button" class="wpn-cm-mini" data-cm-action="slotUses" data-slot="${key}:${s.value + 1}"
+                  title="Restore a ${esc(s.label)} slot"${owned && s.value < s.max ? "" : " disabled"}>+</button>`;
+      }
+      return `
+        <div class="wpn-cm-slotlvl${s.value <= 0 ? " is-empty" : ""}${s.key === "pact" ? " is-pact" : ""}">
+          <span class="wpn-cm-slotlvl-label">${esc(s.label)}</span>
+          <span class="wpn-cm-feat-uses">${uses}</span>
+        </div>`;
+    }).join("");
+
+    return `
+      <div class="wpn-cm-feats-head">
+        <i class="fa-solid fa-wand-sparkles" aria-hidden="true"></i> Spell slots
+      </div>
+      <div class="wpn-cm-slotgrid">${chips}</div>`;
+  }
+
+  function featuresMarkup(entry) {
+    const features = featureList(entry.actor);
+    const slotsHtml = slotsTrackerMarkup(entry);
+    if (!features.length && !slotsHtml) return "";
+
+    const owned = entry.actor.isOwner === true;
+    const st = getState(entry.key);
+
+    const rows = features.map(({ item, uses, activation }) => {
+      const id = esc(item.id);
+      const empty = uses && uses.value <= 0;
+      const slotUsed = FEATURE_SLOTS.includes(activation) && !!st[activation];
+      const when = uses ? periodLabel(uses.period) : "";
+      const sub = [
+        ACTIVATION_LABEL[activation] ?? (activation ? activation : ""),
+        when ? `Recovers: ${when}` : ""
+      ].filter(Boolean).join(" · ");
+      const slotNote = slotUsed ? ` · <span class="is-spent">${esc(ACTIVATION_LABEL[activation])} used</span>` : "";
+
+      let usesHtml = "";
+      if (uses && uses.max <= PIP_LIMIT) {
+        usesHtml = Array.from({ length: uses.max }, (_, i) => {
+          const n = i + 1;
+          const on = n <= uses.value;
+          return `<button type="button" class="wpn-cm-pip${on ? " is-on" : ""}"
+                    data-cm-action="featureUses" data-slot="${id}:${n}" aria-pressed="${on}"
+                    title="${on ? "Available" : "Spent"} — set to ${on && n === uses.value ? n - 1 : n}"${owned ? "" : " disabled"}>
+            <i class="${on ? "fa-solid fa-circle" : "fa-regular fa-circle"}" aria-hidden="true"></i>
+          </button>`;
+        }).join("");
+      } else if (uses) {
+        usesHtml = `
+          <button type="button" class="wpn-cm-mini" data-cm-action="featureUses" data-slot="${id}:${uses.value - 1}"
+                  title="Spend one"${owned && uses.value > 0 ? "" : " disabled"}>−</button>
+          <span class="wpn-cm-feat-count">${uses.value}/${uses.max}</span>
+          <button type="button" class="wpn-cm-mini" data-cm-action="featureUses" data-slot="${id}:${uses.value + 1}"
+                  title="Restore one"${owned && uses.value < uses.max ? "" : " disabled"}>+</button>`;
+      }
+
+      const useTip = !owned
+        ? "Only the owner can use this"
+        : empty
+          ? "No uses left"
+          : slotUsed
+            ? `Use ${item.name} (your ${ACTIVATION_LABEL[activation].toLowerCase()} is already marked used)`
+            : `Use ${item.name}`;
+
+      return `
+        <div class="wpn-cm-feat${empty ? " is-empty" : ""}">
+          <img class="wpn-cm-feat-img" src="${esc(item.img || "icons/svg/book.svg")}" alt="" />
+          <span class="wpn-cm-feat-text">
+            <span class="wpn-cm-feat-name" title="${esc(item.name)}">${esc(item.name)}</span>
+            <span class="wpn-cm-feat-sub">${esc(sub)}${slotNote}</span>
+          </span>
+          <span class="wpn-cm-feat-uses">${usesHtml}</span>
+          <button type="button" class="wpn-cm-mini wpn-cm-use${slotUsed ? " is-slot-used" : ""}"
+                  data-cm-action="useFeature" data-slot="${id}" title="${esc(useTip)}"${
+                    owned && !empty && busy !== "feature" ? "" : " disabled"}>Use</button>
+        </div>`;
+    }).join("");
+
+    const featuresHtml = features.length
+      ? `
+        <div class="wpn-cm-feats-head">
+          <i class="fa-solid fa-star" aria-hidden="true"></i> Features
+        </div>
+        <div class="wpn-cm-feats-list">${rows}</div>`
+      : "";
+
+    return `
+      <div class="wpn-cm-feats">
+        ${featuresHtml}
+        ${slotsHtml}
+      </div>`;
+  }
+
+  function deathMarkup(entry) {
+    const info = deathInfo(entry.actor);
+    if (!info) return "";
+
+    const owned = entry.actor.isOwner === true;
+    const locked = info.stable || info.dead;
+    const state = info.dead ? " is-dead" : info.stable ? " is-stable" : "";
+
+    const pips = (kind, icon) => {
+      const count = info[kind];
+      return Array.from({ length: DEATH_MAX }, (_, i) => {
+        const n = i + 1;
+        const on = n <= count;
+        return `<button type="button" class="wpn-cm-pip is-${kind}${on ? " is-on" : ""}"
+                  data-cm-action="deathMark" data-slot="${kind}:${n}"
+                  aria-pressed="${on}" title="${kind === "success" ? "Success" : "Failure"} ${n}"${owned ? "" : " disabled"}>
+          <i class="${on ? `fa-solid ${icon}` : "fa-regular fa-circle"}" aria-hidden="true"></i>
+        </button>`;
+      }).join("");
+    };
+
+    const rollTip = !owned
+      ? "Only the owner can roll"
+      : info.dead
+        ? "Three failures: the creature is dead"
+        : info.stable
+          ? "Three successes: the creature is stable"
+          : "Roll a death saving throw";
+
+    return `
+      <div class="wpn-cm-death${state}">
+        <div class="wpn-cm-death-head">
+          <span class="wpn-cm-death-title">Death saves</span>
+          <span class="wpn-cm-death-state">${esc(deathStateText(info))}</span>
+        </div>
+        <div class="wpn-cm-death-rows">
+          <div class="wpn-cm-death-row">
+            <span>Successes</span>
+            <span class="wpn-cm-pips">${pips("success", "fa-circle-check")}</span>
+          </div>
+          <div class="wpn-cm-death-row">
+            <span>Failures</span>
+            <span class="wpn-cm-pips">${pips("failure", "fa-circle-xmark")}</span>
+          </div>
+        </div>
+        <div class="wpn-cm-death-foot">
+          <button type="button" class="is-primary" data-cm-action="deathRoll"
+                  title="${esc(rollTip)}"${owned && !locked && busy !== "death" ? "" : " disabled"}>
+            <i class="fa-solid fa-skull" aria-hidden="true"></i> Roll death save
+          </button>
+          <button type="button" data-cm-action="deathClear" title="Clear all death-save marks"${owned ? "" : " disabled"}>
+            <i class="fa-solid fa-eraser" aria-hidden="true"></i> Clear
+          </button>
+        </div>
+      </div>`;
+  }
+
+  function freeMarkup(entry) {
+    const used = !!getState(entry.key).free;
+    return `
+      <button type="button" class="wpn-cm-free${used ? " is-used" : ""}"
+              data-cm-action="toggle" data-slot="free" aria-pressed="${used}">
+        <i class="${used ? "fa-solid fa-square-check" : "fa-regular fa-square"}" aria-hidden="true"></i>
+        <span class="wpn-cm-free-label">Free object interaction</span>
+        <span class="wpn-cm-free-state">${used ? "Used" : "Ready"}</span>
+      </button>`;
+  }
+
+  function launcherMarkup(launcher, opts = {}) {
+    const macro = launcherMacro(launcher.id);
+    const builtIn = macro ? null : BUILT_IN[launcher.id] ?? null;
+    const gmBlocked = launcher.gmOnly && !game.user.isGM;
+    const canvasBlocked = !canvas?.ready;
+    // A built-in fallback means the tile still works, so it is not "missing".
+    const missing = !macro && !builtIn;
+    // Nothing to do for this actor (for example Cast with no spells).
+    const unavailable = launcher.unavailable?.(opts.entry ?? null) || "";
+
+    const classes = [
+      "wpn-cm-launch",
+      opts.wide ? "is-wide" : "",
+      missing && !unavailable ? "is-missing" : "",
+      builtIn ? "is-built-in" : "",
+      gmBlocked || canvasBlocked ? "is-blocked" : "",
+      unavailable ? "is-unavailable" : "",
+      busy === launcher.id ? "is-busy" : ""
+    ].filter(Boolean).join(" ");
+
+    let hint = launcher.hint;
+    if (gmBlocked) hint = "GM only";
+    else if (canvasBlocked) hint = "Open a scene first";
+    else if (unavailable) hint = launcher.unavailableHint ?? "Unavailable";
+    else if (builtIn) hint = builtIn.hint;
+    else if (missing) hint = "Macro not found";
+
+    const title = unavailable
+      ? `${launcher.label} — ${unavailable}`
+      : [
+          launcher.label,
+          hint,
+          missing
+            ? `Missing macro: ${(CFG.macroNames[launcher.id] ?? []).join(" / ")}`
+            : macro
+              ? `Runs ${macro.name}`
+              : "Built in — no companion macro needed"
+        ].join(" — ");
+
+    return `<button type="button" class="${classes}" data-cm-launch="${launcher.id}" title="${esc(title)}"${
+      unavailable ? ` disabled aria-disabled="true"` : ""}>
+      <i class="fa-solid ${launcher.icon}" aria-hidden="true"></i>
+      <span class="wpn-cm-launch-label">${esc(launcher.label)}</span>
+      <span class="wpn-cm-launch-hint">${esc(hint)}</span>
+    </button>`;
+  }
+
+  // GM-only launchers are dropped for players, so the grid stays even. An odd
+  // last button then spans both columns instead of sitting half-width.
+  function launchersMarkup(entry = null) {
+    const visible = LAUNCHERS.filter((l) => !(l.gmOnly && !game.user.isGM));
+    return visible
+      .map((launcher, i) =>
+        launcherMarkup(launcher, {
+          entry,
+          wide: visible.length % 2 === 1 && i === visible.length - 1
+        }))
+      .join("");
+  }
+
+  function endTurnMarkup() {
+    const combat = activeCombat();
+    const allowed = canEndTurn();
+    const started = !!combat?.started;
+    const text = !combat ? "No combat" : started ? "End turn" : "Start combat";
+    const tip = !combat
+      ? "No active combat encounter"
+      : allowed
+        ? (started ? "End this turn and advance the tracker" : "Start the encounter")
+        : started
+          ? "Only the creature whose turn it is can end it. Ask the GM to advance."
+          : "Starting the encounter needs a GM";
+
+    return `<button type="button" class="is-primary" data-cm-action="endTurn"
+              title="${esc(tip)}"${allowed && combat ? "" : " disabled"}>
+      <i class="fa-solid fa-forward" aria-hidden="true"></i> ${esc(text)}
+    </button>`;
+  }
+
+  function hubMarkup() {
+    const entry = activeEntry();
+
+    if (!entry) {
+      return `
+        <style>${style}</style>
+        <div class="wpn-cm">
+          <header class="wpn-cm-head">
+            <img class="wpn-cm-portrait" src="icons/svg/mystery-man.svg" alt="" />
+            <div>
+              <div class="wpn-cm-name">No actor</div>
+              <div class="wpn-cm-sub"><span>Select your token or assign a character</span></div>
+            </div>
+          </header>
+          <p class="wpn-cm-empty">Select a token, assign a character, or start combat.</p>
+          <div class="wpn-cm-grid">${launchersMarkup()}</div>
+          <div class="wpn-cm-foot">
+            <div class="wpn-cm-foot-row">${endTurnMarkup()}</div>
+            <div class="wpn-cm-foot-row">
+              <button type="button" class="is-icon" data-cm-action="refresh" title="Refresh">
+                <i class="fa-solid fa-rotate" aria-hidden="true"></i>
+              </button>
+              <button type="button" class="is-icon" data-cm-action="diagnose" title="Check companion macros">
+                <i class="fa-solid fa-stethoscope" aria-hidden="true"></i>
+              </button>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    const { actor } = entry;
+    const isCurrent = activeCombat()?.combatant?.actor === actor;
+    const owned = actor.isOwner === true;
+
+    const status = lastStatus
+      ? `<p class="wpn-cm-status${lastStatus.startsWith("!") ? " is-bad" : ""}">${esc(lastStatus.replace(/^!/, ""))}</p>`
+      : "";
+
+    return `
+      <style>${style}</style>
+      <div class="wpn-cm">
+        <header class="wpn-cm-head">
+          <img class="wpn-cm-portrait" src="${esc(actor.img || "icons/svg/mystery-man.svg")}" alt="" />
+          <div>
+            <div class="wpn-cm-name">${esc(actor.name)}</div>
+            <div class="wpn-cm-sub">
+              <span>${esc(combatLine(actor))}</span>
+              ${isCurrent && activeCombat()?.started && owned
+                ? `<span class="wpn-cm-badge">Acting now</span>` : ""}
+            </div>
+          </div>
+        </header>
+
+        ${targetsMarkup(entry)}
+        ${deathMarkup(entry)}
+        <div class="wpn-cm-slots">${slotsMarkup(entry)}</div>
+        ${movementMarkup(entry)}
+        ${freeMarkup(entry)}
+        ${featuresMarkup(entry)}
+
+        <div class="wpn-cm-grid">${launchersMarkup(entry)}</div>
+
+        ${status}
+
+        <div class="wpn-cm-foot">
+          <div class="wpn-cm-foot-row">${endTurnMarkup()}</div>
+          <div class="wpn-cm-foot-row">
+            <button type="button" data-cm-action="reset" title="Refresh the current turn's resources">
+              <i class="fa-solid fa-rotate-left" aria-hidden="true"></i> Reset
+            </button>
+            <button type="button" data-cm-action="post" title="Post this summary to chat">
+              <i class="fa-solid fa-comment-dots" aria-hidden="true"></i> Post
+            </button>
+            <button type="button" class="is-icon" data-cm-action="refresh" title="Refresh">
+              <i class="fa-solid fa-rotate" aria-hidden="true"></i>
+            </button>
+            <button type="button" class="is-icon" data-cm-action="diagnose" title="Check companion macros">
+              <i class="fa-solid fa-stethoscope" aria-hidden="true"></i>
+            </button>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function diagnosticMarkup() {
+    const visible = LAUNCHERS.filter((l) => !(l.gmOnly && !game.user.isGM));
+    const rows = visible.map((launcher) => {
+      const macro = launcherMacro(launcher.id);
+      const builtIn = macro ? null : BUILT_IN[launcher.id] ?? null;
+      const names = (CFG.macroNames[launcher.id] ?? []).join(", ");
+      const state = macro ? esc(macro.name) : builtIn ? "built in — no macro needed" : "not found";
+      const bad = !macro && !builtIn;
+
+      return `<div class="wpn-cm-diag-row${bad ? " is-missing" : ""}">
+        <strong>${esc(launcher.label)}</strong>
+        <span>${state}</span>
+      </div>
+      ${bad ? `<div class="wpn-cm-diag-row is-missing"><span>${esc(names)}</span></div>` : ""}`;
+    }).join("");
+
+    return `
+      <style>${style}</style>
+      <div class="wpn-cm">
+        <p class="wpn-cm-status">Companion macros are matched by name. Rename a macro or edit CFG.macroNames.</p>
+        ${rows.includes("is-missing") ? `<p class="wpn-cm-status is-bad">${game.user.isGM
+          ? "Run the install-combat-macros macro (GM folder) to create the missing macros."
+          : "Ask the GM to run install-combat-macros. A macro you lack permission for also shows as not found."}</p>` : ""}
+        <div class="wpn-cm-diag">${rows}</div>
+        <div class="wpn-cm-foot">
+          <div class="wpn-cm-foot-row">
+            <button type="button" data-cm-action="back" title="Back to combat">
+              <i class="fa-solid fa-arrow-left" aria-hidden="true"></i> Back
+            </button>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function content() {
+    return view === "diagnose" ? diagnosticMarkup() : hubMarkup();
+  }
+
+  /* --------------------------- dialog plumbing ---------------------------- */
+
+  function dialogRoot(dialog) {
+    const el = dialog?.element;
+    return el instanceof HTMLElement ? el : el?.[0] ?? null;
+  }
+
+  function windowTitle() {
+    const entry = activeEntry();
+    return entry ? `Combat — ${entry.actor.name}` : "Combat";
+  }
+
+  // Re-renders the open window in place (content and title), keeping focus.
+  // Returns false when there is no window body to write into.
+  function render() {
+    const root = dialogRoot(game[DIALOG_KEY]);
+    if (!root?.isConnected) return false;
+
+    const body = root.querySelector(".dialog-content")
+      ?? root.querySelector(".window-content");
+    if (!body) return false;
+
+    macroCache = null;
+
+    const focused = body.querySelector("[data-cm-action]:focus, [data-cm-launch]:focus");
+    const focusInfo = focused
+      ? {
+          action: focused.dataset.cmAction ?? "",
+          launch: focused.dataset.cmLaunch ?? "",
+          slot: focused.dataset.slot ?? ""
+        }
+      : null;
+
+    body.innerHTML = content();
+
+    const title = root.querySelector(".window-title");
+    if (title) title.textContent = windowTitle();
+
+    if (focusInfo) {
+      const sel = focusInfo.launch
+        ? `[data-cm-launch="${focusInfo.launch}"]`
+        : `[data-cm-action="${focusInfo.action}"]`
+          + (focusInfo.slot ? `[data-slot="${focusInfo.slot}"]` : "");
+      body.querySelector(sel)?.focus();
+    }
+    return true;
+  }
+
+  function onWindowClosed(app) {
+    if (game[DIALOG_KEY] === app) game[DIALOG_KEY] = null;
+    busy = null;
+    // Companion macros fall back to the token selection once the window
+    // is gone.
+    game[ACTOR_KEY] = null;
+  }
+
+  // ApplicationV2 (v12+) avoids the V1 Dialog deprecation warnings of v13+.
+  // V1 Dialog stays as the v11 fallback. Both render the same markup, and
+  // render() above updates either one in place.
+  const AppV2 = foundry.applications?.api?.ApplicationV2 ?? null;
+
+  function createWindow() {
+    if (AppV2) {
+      class CombatMasterApp extends AppV2 {
+        static DEFAULT_OPTIONS = {
+          id: "wpn-combat-master",
+          classes: ["wpn-combat-master"],
+          tag: "div",
+          window: { title: "Combat", icon: "fa-solid fa-swords", resizable: true },
+          position: { width: CFG.width, height: "auto" }
+        };
+
+        // The header reads this on every frame render; render() updates the
+        // live header text between full renders.
+        get title() {
+          return windowTitle();
+        }
+
+        async _renderHTML() {
+          return content();
+        }
+
+        _replaceHTML(result, contentEl) {
+          contentEl.innerHTML = result;
+        }
+
+        _onClose(options) {
+          super._onClose?.(options);
+          onWindowClosed(this);
+        }
+      }
+      return new CombatMasterApp();
+    }
+
+    let dialog;
+    dialog = new Dialog({
+      // ApplicationV1 assigns the title with textContent, so pass it raw.
+      title: windowTitle(),
+      content: content(),
+      buttons: { close: { label: "Close" } },
+      close: () => onWindowClosed(dialog)
+    }, {
+      classes: ["dialog", "wpn-combat-master"],
+      width: CFG.width,
+      resizable: true
+    });
+    return dialog;
+  }
+
+  function showWindow(app) {
+    if (AppV2 && app instanceof AppV2) return app.render({ force: true });
+    return app.render(true, { focus: true });
+  }
+
+  function openHub() {
+    const app = game[DIALOG_KEY];
+    const existing = dialogRoot(app);
+    if (existing?.isConnected) {
+      // Re-running the macro must bring a minimized or buried window back:
+      // updating its content alone leaves it exactly where it was, which looks
+      // like the macro did nothing.
+      if ((app?.minimized ?? app?._minimized) === true) app.maximize?.();
+      try {
+        if (typeof app?.bringToFront === "function") app.bringToFront();
+        else app?.bringToTop?.();
+      } catch { /* not rendered yet */ }
+      if (!render()) showWindow(app);
+      return;
+    }
+    if (app) game[DIALOG_KEY] = null;   // stale instance, its window is gone
+
+    view = "hub";
+    lastStatus = "";
+    macroCache = null;
+
+    const created = createWindow();
+    game[DIALOG_KEY] = created;
+    Promise.resolve(showWindow(created)).catch((err) => {
+      console.error("combat-master | window failed:", err);
+      ui.notifications.error(`Combat window failed: ${err?.message ?? err}`);
+      onWindowClosed(created);
+    });
+  }
+
+  /* -------------------------------- turn ---------------------------------- */
+
+  // Takes combatants, not names: a chat post is public, so hidden creatures
+  // are masked there even for the GM.
+  function announceTurn({ ending, next, roundBefore, roundAfter }) {
+    const newRound = roundAfter > roundBefore;
+    const roundText = newRound ? ` — Round ${roundAfter}` : "";
+    const publicView = CFG.announce === "chat" && !CFG.whisperGM;
+    const endingName = label(ending, publicView);
+    const text = next
+      ? `${endingName} ends their turn. Now up: ${label(next, publicView)}${roundText}.`
+      : `${endingName} ends their turn. No combatant is active.`;
+
+    switch (CFG.announce) {
+      case "none":
+        return;
+      case "chat": {
+        const data = {
+          content: `<p><strong>${esc(text)}</strong></p>`,
+          speaker: { alias: "Combat" }
+        };
+        if (CFG.whisperGM) {
+          data.whisper = ChatMessage.getWhisperRecipients("GM").map((u) => u.id);
+        }
+        Promise.resolve(ChatMessage.create(data)).catch((err) =>
+          console.error("combat-master | turn announcement failed:", err));
+        return;
+      }
+      default:
+        ui.notifications.info(text);
+    }
+  }
+
+  async function endTurn() {
+    const combat = activeCombat();
+    if (!combat) return ui.notifications.warn("No active combat encounter.");
+    if (!canEndTurn()) {
+      return ui.notifications.warn(
+        !combat.started
+          ? "Starting the encounter needs a GM."
+          : "Only the creature whose turn it is can end it. Ask the GM to advance."
+      );
+    }
+
+    // Not started yet: starting the encounter makes the first combatant active.
+    if (!combat.started) {
+      try {
+        await combat.startCombat();
+      } catch (err) {
+        console.error("combat-master | startCombat failed:", err);
+        return ui.notifications.error(`Combat did not start: ${err?.message ?? err}`);
+      }
+      // Mark it active too, so game.combat resolves on every client even when
+      // the Combat Tracker sidebar tab is closed.
+      if (combat.active !== true && typeof combat.activate === "function") {
+        try {
+          await combat.activate();
+        } catch (err) {
+          console.warn("combat-master | could not activate the encounter:", err);
+        }
+      }
+      const first = combat.combatant;
+      ui.notifications.info(
+        first ? `Combat started — ${label(first)} is up first.` : "Combat started."
+      );
+      render();
+      return;
+    }
+
+    const ending = combat.combatant ?? null;
+    const roundBefore = combat.round ?? 0;
+
+    // A GM can mark a started encounter active, so game.combat resolves for
+    // players who have the Combat Tracker sidebar tab closed.
+    if (game.user.isGM && combat.active !== true && typeof combat.activate === "function") {
+      try {
+        await combat.activate();
+      } catch (err) {
+        console.warn("combat-master | could not activate the encounter:", err);
+      }
+    }
+
+    // Fires the turn-end hooks, then moves the pointer forward (skipping
+    // defeated combatants, rolling over into a new round at the end). Core
+    // rejects this if this client neither is the GM nor owns the combatant.
+    try {
+      await combat.nextTurn();
+    } catch (err) {
+      console.error("combat-master | nextTurn failed:", err);
+      return ui.notifications.error(`Turn not advanced: ${err?.message ?? err}`);
+    }
+
+    announceTurn({
+      ending,
+      next: combat.combatant ?? null,
+      roundBefore,
+      roundAfter: combat.round ?? 0
+    });
+    render();
+  }
+
+  /* ----------------------------- interaction ------------------------------ */
+
+  async function onTrackerAction(action, btn) {
+    // Turn control does not depend on this window having an actor.
+    if (action === "endTurn") return endTurn();
+
+    const entry = activeEntry();
+    if (!entry) return;
+
+    const st = getState(entry.key);
+
+    if (action === "toggle") {
+      const slot = btn.dataset.slot;
+      // States created by an older action-tracker have no `dash` key yet.
+      if (slot && (slot in st || slot === "dash")) st[slot] = !st[slot];
+      render();
+    } else if (action === "move") {
+      const delta = Number(btn.dataset.delta) || 0;
+      st.moved = Math.max(0, st.moved + delta);
+      render();
+    } else if (action === "reset") {
+      states()[entry.key] = freshState();
+      render();
+    } else if (action === "useFeature") {
+      if (busy) return;
+      busy = "feature";
+      render();
+      try {
+        await useFeature(entry, btn.dataset.slot);
+      } finally {
+        busy = null;
+        render();
+      }
+    } else if (action === "slotUses") {
+      const [key, raw] = String(btn.dataset.slot ?? "").split(":");
+      let n = Number(raw);
+      // Pips: clicking the highest available pip spends it.
+      const slot = spellSlots(entry.actor).find((s) => s.key === key);
+      if (slot && btn.classList.contains("wpn-cm-pip") && n === slot.value) n -= 1;
+      await setSpellSlots(entry.actor, key, n);
+      render();
+    } else if (action === "featureUses") {
+      const raw = String(btn.dataset.slot ?? "");
+      const cut = raw.lastIndexOf(":");
+      const itemId = raw.slice(0, cut);
+      let n = Number(raw.slice(cut + 1));
+      // Pips: clicking the highest available pip spends it.
+      const uses = featureUses(entry.actor.items?.get?.(itemId));
+      if (uses && uses.max <= PIP_LIMIT && btn.classList.contains("wpn-cm-pip") && n === uses.value) n -= 1;
+      await setFeatureUses(entry.actor, itemId, n);
+      render();
+    } else if (action === "panTarget") {
+      panTo(currentTargets().find((t) => t.id === btn.dataset.slot));
+    } else if (action === "untarget") {
+      const t = currentTargets().find((x) => x.id === btn.dataset.slot);
+      if (t) await untarget([t]);
+      render();
+    } else if (action === "clearTargets") {
+      await untarget(currentTargets());
+      render();
+    } else if (action === "deathRoll") {
+      if (busy) return;
+      busy = "death";
+      render();
+      try {
+        await rollDeathSave(entry.actor);
+      } finally {
+        busy = null;
+        render();
+      }
+    } else if (action === "deathMark") {
+      const [kind, count] = String(btn.dataset.slot ?? "").split(":");
+      await setDeathMark(entry.actor, kind, count);
+      render();
+    } else if (action === "deathClear") {
+      await clearDeathMarks(entry.actor);
+      render();
+    } else if (action === "post") {
+      await postSummary(entry);
+    } else if (action === "refresh") {
+      render();
+    } else if (action === "diagnose") {
+      view = "diagnose";
+      render();
+    } else if (action === "back") {
+      view = "hub";
+      render();
+    }
+  }
+
+  async function launch(id) {
+    const launcher = LAUNCHERS.find((l) => l.id === id);
+    if (!launcher) return;
+
+    if (launcher.gmOnly && !game.user.isGM) {
+      return ui.notifications.warn("That action is GM only.");
+    }
+    if (!canvas?.ready) return ui.notifications.warn("Open a scene first.");
+    const reason = launcher.unavailable?.(activeEntry()) || "";
+    if (reason) return ui.notifications.info(`${reason}.`);
+    // One launch at a time: keyboard activation ignores the busy tile's
+    // pointer-events, and overlapping runs would fight over `busy`.
+    if (busy) return;
+
+    const macro = resolveMacro(id);
+    const builtIn = macro ? null : BUILT_IN[id] ?? null;
+
+    if (!macro && !builtIn) {
+      view = "diagnose";
+      render();
+      return;
+    }
+
+    busy = id;
+    lastStatus = "";
+    render();
+
+    const name = macro?.name ?? `${launcher.label} (built in)`;
+
+    try {
+      // Make the companion macro work on the actor this window shows. The
+      // hint is stamped last, right before the run, so its 5 s window holds.
+      const entry = activeEntry();
+      await selectActiveToken(entry);
+      publishActiveActor(entry);
+
+      if (macro) await runMacroDoc(macro);
+      else await builtIn.run();
+      lastStatus = macro ? `Started ${macro.name}.` : `${launcher.label}: built in.`;
+    } catch (err) {
+      console.error(`combat-master | ${name} failed:`, err);
+      lastStatus = `!${name} failed: ${err?.message ?? err}`;
+      ui.notifications.error(`${name} failed — see the console.`);
+    } finally {
+      busy = null;
+      setTimeout(render, 0);
+    }
+  }
+
+  function onClick(btn) {
+    const action = btn.dataset.cmAction;
+    if (action) return onTrackerAction(action, btn);
+
+    const id = btn.dataset.cmLaunch;
+    if (id) return launch(id);
+  }
+
+  if (!game[CLICK_KEY]) {
+    game[CLICK_KEY] = true;
+    document.addEventListener("click", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target) return;
+      const btn = target.closest("[data-cm-action], [data-cm-launch]");
+      if (!btn || !btn.closest(".wpn-cm")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      Promise.resolve()
+        .then(() => game.__combatMasterClick?.(btn))
+        .catch((err) => {
+          console.error("combat-master | action failed:", err);
+          ui.notifications.error(`Combat master: ${err?.message ?? err}`);
+        });
+    });
+  }
+  game.__combatMasterClick = onClick;
+
+  // The V1 Dialog (v11 fallback) treats Enter anywhere inside it as "submit
+  // the focused or default dialog button"; on one of our buttons that has no
+  // choice and throws. With either window, Space on a focused button also
+  // reaches core's pause keybinding.
+  // Stop both keys before they bubble (capture phase on document runs before
+  // the Dialog and KeyboardManager listeners); the browser's native button
+  // activation still fires a click, which the listener above handles.
+  if (!game[KEY_KEY]) {
+    game[KEY_KEY] = true;
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      const target = event.target instanceof Element ? event.target : null;
+      const btn = target?.closest?.("[data-cm-action], [data-cm-launch]");
+      if (!btn || !btn.closest(".wpn-cm")) return;
+      event.stopPropagation();
+    }, true);
+  }
+
+  /* -------------------------------- hooks --------------------------------- */
+
+  // Last known position of every token on the canvas. updateToken fires on
+  // every client, so each client measures moves itself (preUpdateToken only
+  // fires on the client that made the change).
+  const posCache = (game[POS_KEY] ??= new Map());
+
+  function seedPositions() {
+    posCache.clear();
+    for (const token of canvas?.tokens?.placeables ?? []) {
+      const doc = token.document ?? token;
+      if (doc?.id) posCache.set(doc.id, { x: doc.x, y: doc.y });
+    }
+  }
+
+  // Drop combatant-keyed state for combats that no longer exist.
+  function pruneStates(deletedId = null) {
+    const live = new Set();
+    for (const combat of game.combats ?? []) {
+      if (deletedId && combat.id === deletedId) continue;
+      for (const c of combat.combatants ?? []) live.add(`c:${c.id}`);
+    }
+    for (const key of Object.keys(states())) {
+      if (key.startsWith("c:") && !live.has(key)) delete states()[key];
+    }
+  }
+
+  function resetAllState() {
+    for (const key of Object.keys(states())) delete states()[key];
+  }
+
+  /* ------------------------- end-combat broadcast -------------------------- */
+
+  // end-combat.js deletes the encounter by default (handled in onDeleteCombat).
+  // When it keeps the encounter it writes world.combatMasterReset on the
+  // Combat document; flags reach every client through the normal update
+  // pipeline, so no module socket is needed. Only an update that carries the
+  // flag counts, so a stale flag never fires again on later turn changes.
+  function onResetBroadcast(combat, changed) {
+    if (!foundry.utils.hasProperty(changed ?? {}, "flags.world.combatMasterReset")) return false;
+    const flag = combat?.flags?.world?.combatMasterReset;
+    if (!flag) return false;
+
+    const at = Number(flag.at) || 0;
+    if (game.__cmSeenReset === at) return false;
+    game.__cmSeenReset = at;
+
+    resetAllState();
+    // end-combat.js already told the user who ran it.
+    if (flag.by !== game.user.id) ui.notifications.info("Combat ended — action state reset.");
+    return true;
+  }
+
+  function onTurnChange(combat, changed) {
+    if (!combat) return;
+    const wasReset = onResetBroadcast(combat, changed);
+
+    const turnChanged = "turn" in changed || "round" in changed || "started" in changed;
+    if (turnChanged) {
+      const combatant = combat.started ? combat.combatant : null;
+      if (CFG.autoReset && combatant) {
+        const key = `c:${combatant.id}`;
+        if (states()[key]) states()[key] = freshState();
+      }
+    }
+    if (wasReset || turnChanged) refreshAll();
+  }
+
+  // The shared hooks call whichever script ran last, so refresh both windows.
+  function refreshAll() {
+    render();
+    game.__actionTrackerHudRefresh?.();
+  }
+
+  // v13+ fires the documented moveToken hook on every client with the measured
+  // path of the move (movement.passed.distance) and its method ("undo" for
+  // Ctrl+Z). There updateToken only keeps the position cache current, so a
+  // move is never counted twice. v11/v12 measure a straight line from the
+  // cache in updateToken.
+  const HAS_MOVE_HOOK = Number(game.release?.generation) >= 13;
+
+  // The combatant whose turn it is, when `doc` is its token.
+  function movingCombatant(doc) {
+    if (!CFG.trackMovement) return null;
+    if (!canvas?.scene || doc?.parent !== canvas.scene) return null;
+
+    const combat = activeCombat();
+    if (!combat?.started) return null;
+
+    const combatant = combat.combatant;
+    return combatant && combatant.tokenId === doc.id ? combatant : null;
+  }
+
+  function addMovement(combatant, distance, isUndo) {
+    if (!Number.isFinite(distance) || distance <= 0.01) return;
+    const st = getState(`c:${combatant.id}`);
+    // Ctrl+Z on a move gives the distance back instead of spending it again.
+    st.moved = isUndo ? Math.max(0, st.moved - distance) : st.moved + distance;
+    refreshAll();
+  }
+
+  function onMove(doc, changes, options) {
+    if (!("x" in changes) && !("y" in changes)) return;
+    if (!canvas?.scene || doc.parent !== canvas.scene) return;
+
+    const prev = posCache.get(doc.id) ?? null;
+    posCache.set(doc.id, { x: doc.x, y: doc.y });
+    if (HAS_MOVE_HOOK || !prev) return;
+
+    const combatant = movingCombatant(doc);
+    if (!combatant) return;
+
+    // `isUndo` is what v11/v12 PlaceablesLayer#undoHistory passes; it is not
+    // in the public API docs, so a missing flag simply counts the move.
+    addMovement(combatant, measureBetween(prev, { x: doc.x, y: doc.y }), options?.isUndo === true);
+  }
+
+  function onMoveToken(doc, movement) {
+    if (doc?.id && canvas?.scene && doc.parent === canvas.scene) {
+      posCache.set(doc.id, { x: doc.x, y: doc.y });
+    }
+    const combatant = movingCombatant(doc);
+    if (!combatant) return;
+
+    let distance = Number(movement?.passed?.distance);
+    if (!Number.isFinite(distance) || distance < 0) {
+      // Malformed movement data: fall back to the straight line.
+      const origin = movement?.origin;
+      const dest = movement?.destination;
+      distance = origin && dest ? measureBetween(origin, dest) : NaN;
+    }
+    addMovement(combatant, distance, movement?.method === "undo");
+  }
+
+  // One handler for both scripts: drop state of the deleted encounter, or all
+  // state once no encounter is left.
+  function onDeleteCombat(combat) {
+    const remaining = Array.from(game.combats ?? []).filter((c) => c.id !== combat?.id);
+    if (!remaining.length) resetAllState();
+    else pruneStates(combat?.id ?? null);
+    refreshAll();
+  }
+
+  // V1 listeners (older sessions) stay registered; their handlers are cleared
+  // so they do nothing. The flag is still set so an old action-tracker copy
+  // does not register a second V1 set.
+  game[HOOK_KEY] = true;
+  game.__actionTrackerOnTurn = null;
+  game.__actionTrackerPreMove = null;
+  game.__actionTrackerOnMove = null;
+  game.__combatMasterResetCheck = null;
+
+  if (!game[HOOK_KEY_V2]) {
+    game[HOOK_KEY_V2] = true;
+    Hooks.on("updateCombat", (c, ch, o, u) => game.__actionTrackerOnTurnV2?.(c, ch, o, u));
+    Hooks.on("updateToken", (d, ch, o, u) => game.__actionTrackerOnMoveV2?.(d, ch, o, u));
+    Hooks.on("canvasReady", () => game.__actionTrackerSeedPositions?.());
+    Hooks.on("deleteCombat", (c) => game.__actionTrackerOnDeleteCombatV2?.(c));
+    Hooks.on("controlToken", () => game.__actionTrackerRefresh?.());
+  }
+
+  // Registered by both scripts under their own flag, so they exist whichever
+  // script ran first.
+  if (!game.__actionTrackerHooksV2b) {
+    game.__actionTrackerHooksV2b = true;
+    Hooks.on("createToken", (d) => game.__tokenPosCache?.set?.(d.id, { x: d.x, y: d.y }));
+    Hooks.on("updateActor", () => game.__actionTrackerRefresh?.());
+  }
+
+  // v13+ only: the moveToken hook carries the measured movement path.
+  if (HAS_MOVE_HOOK && !game.__combatMasterHooksV3) {
+    game.__combatMasterHooksV3 = true;
+    Hooks.on("moveToken", (d, m, o, u) => game.__combatMasterOnMoveToken?.(d, m, o, u));
+  }
+  game.__combatMasterOnMoveToken = onMoveToken;
+
+  // Target panel: redraw when this user's targets change, or when a token
+  // moves, changes elevation or visibility, or is deleted while something is
+  // targeted. Several events in a row (clearing many targets) share one render.
+  let targetRenderQueued = false;
+  function scheduleTargetRender() {
+    if (targetRenderQueued) return;
+    targetRenderQueued = true;
+    setTimeout(() => {
+      targetRenderQueued = false;
+      render();
+    }, 0);
+  }
+
+  const TARGET_FIELDS = ["x", "y", "elevation", "hidden", "disposition", "name", "displayName", "width", "height"];
+
+  function onTargetToken(user) {
+    if (user?.id === game.user.id) scheduleTargetRender();
+  }
+
+  function onTargetTokenChanged(doc, changes) {
+    if (!game.user.targets?.size) return;
+    if (changes && !TARGET_FIELDS.some((k) => k in changes)) return;
+    scheduleTargetRender();
+  }
+
+  if (!game.__combatMasterHooksTarget) {
+    game.__combatMasterHooksTarget = true;
+    Hooks.on("targetToken", (u, t, on) => game.__combatMasterOnTarget?.(u, t, on));
+    Hooks.on("updateToken", (d, ch) => game.__combatMasterOnTargetMove?.(d, ch));
+    Hooks.on("deleteToken", (d) => game.__combatMasterOnTargetMove?.(d, null));
+  }
+  /* ------------------------ automatic slot marking ------------------------ */
+  // Every client sees every new chat message, so marking from messages keeps
+  // the GM's and the player's windows in step without a socket:
+  //   • dnd5e usage cards (sheet, Cast tile, Features panel): the activity's
+  //     (4.x+) or item's (2.x / 3.x) activation type. Roll messages (attack,
+  //     damage, save) are skipped, so one use marks one slot.
+  //   • weapon-attack-damage.js attack cards: the weapon's attack activation.
+  //   • flags.world.cmSlot overrides the slot (opportunity-attacks.js stamps
+  //     "reaction" on the attack it rolls).
+  // Only creatures in a started encounter are marked: nothing resets the slots
+  // outside combat. Turn start still resets them (CFG.autoReset), so an action
+  // used off-turn is cleared at the creature's own turn, while a reaction stays
+  // spent until then, as in the rules.
+
+  function docFromUuid(uuid) {
+    if (!uuid) return null;
+    try {
+      return fromUuidSync(uuid) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  function actorFromRef(ref) {
+    const doc = docFromUuid(ref);
+    if (doc?.documentName === "Token") return doc.actor ?? null;
+    return doc?.documentName === "Actor" ? doc : null;
+  }
+
+  function activityActivation(item, activityId, preferType = "") {
+    const acts = item?.system?.activities;
+    let act = null;
+    if (acts) {
+      try {
+        act = (activityId && acts.get?.(activityId))
+          || (preferType && acts.getByType?.(preferType)?.[0])
+          || null;
+      } catch {
+        act = null;
+      }
+    }
+    return String((act ?? firstActivity(item))?.activation?.type ?? item?.system?.activation?.type ?? "");
+  }
+
+  function slotFromMessage(message) {
+    const flags = message?.flags ?? {};
+    const d = flags.dnd5e ?? {};
+    const wpn = flags["wpn-macro"];
+    let item = null;
+    let activation = "";
+
+    if (wpn?.kind === "attack") {
+      item = actorFromRef(wpn.actorRef)?.items?.get?.(wpn.itemId) ?? null;
+      activation = activityActivation(item, null, "attack") || "action";
+    } else {
+      // Usage cards only: 4.x+ marks them messageType "usage"; 2.x / 3.x item
+      // cards carry flags.dnd5e.use. Rolls carry flags.dnd5e.roll.
+      if (d.roll) return null;
+      if (d.messageType && d.messageType !== "usage") return null;
+      if (!d.activity && !d.use) return null;
+
+      item = docFromUuid(d.item?.uuid ?? d.use?.itemUuid);
+      if (!item && d.use?.itemId) {
+        const speaker = ChatMessage.getSpeakerActor?.(message.speaker) ?? null;
+        item = speaker?.items?.get?.(d.use.itemId) ?? null;
+      }
+      activation = activityActivation(item, d.activity?.id ?? null);
+    }
+
+    const actor = item?.parent;
+    if (!actor || actor.documentName !== "Actor") return null;
+
+    const slot = flags.world?.cmSlot || activation;
+    return FEATURE_SLOTS.includes(slot) ? { actor, item, slot } : null;
+  }
+
+  function onChatMessageCreated(message) {
+    if (!CFG.autoMarkSlots) return;
+    const hit = slotFromMessage(message);
+    if (!hit) return;
+
+    const combatant = combatantFor(hit.actor);
+    if (!combatant) return;
+
+    const st = getState(`c:${combatant.id}`);
+    if (st[hit.slot]) return;
+    st[hit.slot] = true;
+
+    if (activeEntry()?.actor === hit.actor) {
+      const slotName = SLOTS.find((s) => s.id === hit.slot)?.label ?? hit.slot;
+      lastStatus = `${slotName} used: ${hit.item.name}.`;
+    }
+    refreshAll();
+  }
+
+  if (!game.__combatMasterHooksChat) {
+    game.__combatMasterHooksChat = true;
+    Hooks.on("createChatMessage", (m) => game.__combatMasterOnChat?.(m));
+  }
+  game.__combatMasterOnChat = onChatMessageCreated;
+
+  // Features panel: uses change on the item, not the actor (spending a use,
+  // short / long rests, adding or removing features).
+  function onFeatureItemChanged(item) {
+    const actor = item?.parent;
+    if (!actor || actor.documentName !== "Actor") return;
+    if (activeEntry()?.actor !== actor) return;
+    scheduleTargetRender();
+  }
+
+  if (!game.__combatMasterHooksFeatures) {
+    game.__combatMasterHooksFeatures = true;
+    for (const hook of ["createItem", "updateItem", "deleteItem"]) {
+      Hooks.on(hook, (item) => game.__combatMasterOnFeatureItem?.(item));
+    }
+  }
+  game.__combatMasterOnFeatureItem = onFeatureItemChanged;
+
+  game.__combatMasterOnTarget = onTargetToken;
+  game.__combatMasterOnTargetMove = onTargetTokenChanged;
+
+  game.__actionTrackerOnTurnV2 = onTurnChange;
+  game.__actionTrackerOnMoveV2 = onMove;
+  game.__actionTrackerSeedPositions = seedPositions;
+  game.__actionTrackerOnDeleteCombatV2 = onDeleteCombat;
+  game.__actionTrackerRefresh = refreshAll;
+  game.__combatMasterRefresh = render;
+
+  seedPositions();
+
+  /* --------------------------------- run ---------------------------------- */
+
+  if (!activeEntry()) {
+    ui.notifications.info("Select your token or assign a character to see combat options.");
+  }
+
+  try {
+    openHub();
+  } catch (err) {
+    console.error("combat-master | window failed:", err);
+    ui.notifications.error(`Combat window failed: ${err?.message ?? err}`);
+  }
+})();

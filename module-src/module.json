@@ -1,0 +1,19 @@
+{
+  "id": "foundry-macros",
+  "title": "Foundry Macros",
+  "description": "Installs the bundled Foundry VTT script macros into the world. A GM confirms once per bundle version; existing macros keep their edits unless the GM chooses to replace them.",
+  "version": "1.0.0",
+  "authors": [
+    {
+      "name": "Foundry Macros"
+    }
+  ],
+  "compatibility": {
+    "minimum": "11",
+    "verified": "14"
+  },
+  "esmodules": [
+    "scripts/main.js"
+  ],
+  "socket": false
+}

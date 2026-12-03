@@ -1,0 +1,406 @@
+# Foundry VTT macros
+
+| File | What it does |
+| --- | --- |
+| `weapon-attack-damage.js` | Weapon buttons → attack roll → damage button → apply to target |
+| `end-turn.js` | End the current turn and advance the combat tracker |
+| `end-combat.js` | GM: end the encounter, reset trackers, clean up the scene |
+| `combat-master.js` | Combat window: actions, movement, and launch tiles for the other macros |
+| `opportunity-attacks.js` | GM: watch movement and prompt opportunity attacks |
+| `cast-spell.js` | Spell picker that casts through the system |
+| `roll-saving-throw.js` | Saving throw for every selected token |
+| `install-combat-macros.js` | GM: create every macro Combat master links to (generated) |
+
+All are script macros: **Macros** tab → *Create Macro* → Type **Script** → paste
+the file → save (optionally drag onto the hotbar).
+
+---
+
+## Foundry module (dist/foundry-macros)
+
+A Foundry VTT add-on module installs every bundled script macro in one step:
+the Combat master set, End Turn, End Combat, the selection and condition
+helpers, and the Drowned Seal puzzle macros.
+
+1. Run `node tools/build-module.mjs` to rebuild `dist/foundry-macros`.
+2. Copy that folder into Foundry's `Data/modules` directory.
+3. Restart Foundry, enable **Foundry Macros**, and log in as the active GM.
+4. Confirm the install dialog. Macros go into a **Foundry Macros** folder.
+
+The module prompts once per bundle version. Existing macros are matched by
+name, and edits are kept unless **Replace macros that differ** is checked.
+Players need the core **Use Script Macros** permission. Run the dialog again
+with `game.foundryMacros.open()` in the browser console.
+
+`tools/macros.mjs` is the shared macro catalogue for the module and for
+`GM/install-combat-macros.js`. Module sources are in `module-src/`; install
+notes are in `dist/foundry-macros/README.md`.
+
+### Publish as a GitHub release
+
+Build the release assets with your repository name. The manifest and download
+URLs are written into `module.json`:
+
+```powershell
+$env:MODULE_REPO="your-name/foundry-macros"
+node tools/build-module.mjs
+```
+
+This writes `dist/release/module.json` and `dist/release/foundry-macros.zip`.
+The zip has `module.json` at its root, which is what Foundry expects.
+
+Publish the repository and tag the version:
+
+```powershell
+git init
+git add .
+git commit -m "Foundry Macros 1.0.0"
+git branch -M main
+git remote add origin https://github.com/your-name/foundry-macros.git
+git push -u origin main
+git tag 1.0.0
+git push origin 1.0.0
+```
+
+The tag must equal `version` in `module-src/module.json`. The workflow in
+`.github/workflows/release.yml` builds the assets and attaches both files to
+the GitHub release. Without Actions, create release `1.0.0` by hand and upload
+those two files.
+
+Install on any Foundry server from the manifest URL:
+
+```
+https://github.com/your-name/foundry-macros/releases/latest/download/module.json
+```
+
+---
+
+## Weapon Attack → Damage (weapon-attack-damage.js)
+
+D&D 5e (dnd5e 2.x, 3.x, and 4.x/5.x via attack activities), Foundry v11–v14.
+Resistances, immunities and magical/silvered bypass need dnd5e 3.0+; on 2.x the
+macro applies a flat total.
+
+## Install
+1. In Foundry: **Macros** tab → *Create Macro*.
+2. Type: **Script**. Name it e.g. "Weapon Attack".
+3. Paste the contents of `weapon-attack-damage.js` into the macro body.
+4. Save. (Optional: drag onto the hotbar, or put it in a macro compendium.)
+
+## Use
+1. Select your PC's token (or assign a character to your user), or open Combat
+   master, which selects the token and names the actor for you.
+2. Target an enemy (right-click → *Target*).
+3. Launch the macro → a dialog lists the weapons with To Hit / Damage.
+4. Click a weapon (or press Enter on a focused row) → the attack rolls, compares
+   to the target's AC, and posts a card.
+5. On a hit, click **Roll Damage** → damage is rolled and applied to the target.
+
+## Behaviour
+- To-hit is rolled as `1d20 + <system attack formula>`: `activity.getAttackData()`
+  on dnd5e 4.x+, `item.getAttackToHit()` on 2.x/3.x, then `labels.toHit`, then a
+  recompute. Dice bonuses such as Bless count.
+- Damage on 4.x+ comes from `activity.getDamageConfig()`, which includes base
+  damage, `@mod`, the magical bonus and actor bonuses. On 2.x/3.x it comes from
+  `system.damage.parts`, plus `magicalBonus` (3.1+, only when `magicAvailable`)
+  and the actor's `bonuses.mwak/rwak.damage`. Unknown `@` references count as 0,
+  and each part is at least 0. Multiple damage types are applied separately.
+- Criticals use the system's crit threshold (e.g. Champion 19) and its extra crit
+  damage. Plain dice double (`1d8+3` → `2d8+3`); dice with modifiers are rolled
+  twice. A nat 20 always hits, a nat 1 always misses.
+- Only the **first** targeted token is used.
+- Attack and damage chat cards honour the core *roll mode* setting.
+- Attacker and target are stored by UUID, so unlinked tokens are handled
+  correctly.
+- **Roll Damage** works only for an owner of the attacker who can update the
+  attack message (its author or a GM), once per attack. The card is marked
+  `wpn-macro.damageRolled`.
+- Damage is applied by the clicking client, which must have permission to update
+  the target actor.
+- **NPC targets.** When a player rolls damage against a creature they do not own,
+  the card keeps the numbers and shows an **Apply** button. Only the active GM can
+  apply it. The amounts come from the card's flags and are checked against its
+  dice. The `wpn-macro.applied` flag is written before the damage is applied and
+  rolled back on failure, so a second click (or a reloaded chat log) cannot apply
+  the same hit twice. Applying also rewrites the card to show the new HP. The GM
+  client must have run this macro once in the session — that is what installs the
+  card's click listener.
+
+## Dice So Nice
+Both the attack and the damage roll are sent to Dice So Nice explicitly with
+`game.dice3d.showForRoll(...)`, using the message's own whisper/blind data (so
+`gmroll` / `blind` / `self` roll modes behave correctly). The chat card is created
+**after** the dice land, so a result is never revealed early.
+
+- The message is flagged `dice-so-nice.skip` only when every roll was animated (or
+  when `diceSoNice: false`). Dice So Nice honours that flag from 6.1.0; older
+  versions are handled through its message hook on clients that ran the macro.
+- If the explicit call fails, the flag is left off and Dice So Nice's normal
+  chat-message detection animates the roll as a fallback.
+- Multi-type damage (e.g. `1d8 + 2d6`) animates each damage roll in turn and then
+  posts a single card with every damage part.
+
+## Weapon dialog
+DialogV2 on v12+, classic Dialog on v11. 640px wide and resizable. A single list,
+max height 42vh with scrolling. Long names are truncated with a tooltip. Enter on
+a focused row attacks. The target's AC is shown only when `showTargetAC` is true.
+
+Damage cards and notifications never show the target's hit points. After damage
+is applied, the card shows a health bar with no numbers (same colours and 10%
+steps as Combat master's target panel).
+
+With a target, the picker shows the distance and marks each weapon:
+
+- **Green — In reach / In range**: melee reach, or normal range for ranged and
+  thrown weapons. No disadvantage.
+- **Amber — Disadvantage**: long range, or a ranged/thrown attack while a hostile,
+  non-incapacitated creature is within 5 ft (the target, or any visible token
+  of the opposite disposition).
+- **Dimmed red — Out of range**: beyond reach and long range. Still clickable.
+
+Distance is measured between the closest squares of the two tokens, with height
+difference counted like a diagonal. Weapon and scene units (ft, m, mi) are
+converted. Hover the tag to see the weapon's reach and range. No marks appear
+when the attacker has no token on the scene. The marks are a guide only: the
+attack roll itself is not changed.
+
+## Configuration
+Edit `CFG` at the top of the macro:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `onlyEquipped` | `false` | list only equipped weapons |
+| `requireTarget` | `false` | refuse to roll without a target |
+| `autoApplyDamage` | `true` | `false` = roll and post damage without applying it |
+| `diceSoNice` | `true` | `false` = suppress the 3D dice animation |
+| `closeOnAttack` | `true` | `false` = keep the weapon picker open for repeat attacks |
+| `showTargetAC` | `game.user.isGM` | show the target's AC in the picker and on cards |
+
+## Notes
+- The macro posts its own cards, so Midi-QOL / DAE automation does not intercept it.
+- Chat cards use inline styles, so they look the same on every client.
+- Card buttons use one delegated `document` click listener that looks up the
+  current handler on `game` at click time, so re-running the macro after an edit
+  immediately uses the new code. After a page reload, run the macro once to
+  re-arm the listener.
+- Cards made by versions before 2026-11-15 refuse and ask you to re-roll the
+  attack.
+- The Combat master hint is `{ tokenUuid, actorUuid, at }` and is valid for 5
+  seconds, so a hotbar run uses your own selection.
+- Dice So Nice is optional; without it the cards simply appear immediately.
+
+---
+
+## End Turn → Next Turn (end-turn.js)
+
+Ends the active combatant's turn and moves the tracker on to the next combatant,
+starting a new round after the last one. System-agnostic; tuned for dnd5e,
+Foundry v11–v14.
+
+### Use
+1. Make sure an encounter is running (a GM running the macro starts it if it
+   hasn't been started yet; players cannot start an encounter).
+2. Run the macro. The current combatant's turn ends and the next one becomes
+   active.
+3. Optional: bind it to a key or hotbar slot for a one-click "done".
+
+### Behaviour
+- Uses `Combat#nextTurn()`, so the normal turn-change hooks fire. Modules that
+  react to turn end/start (Times Up, Convenient Effects, DAE, Midi-QOL, …) keep
+  working — this is deliberately **not** a raw `combat.update({ turn })`.
+- Wraps into a new round (and fires the round hook) when the last combatant's
+  turn ends.
+- Defeated combatants are skipped, using the tracker's own rules for the
+  installed Foundry version.
+- If the encounter hasn't started and a GM runs the macro, it is started and the
+  first combatant is announced instead of advancing.
+- Refuses to run when the user is neither a GM nor the owner of the combatant
+  whose turn is current.
+- Names respect visibility. Hidden combatants show as *Unknown creature* to
+  players and in public chat cards. For other combatants the token's *Display
+  Name* setting decides: public chat cards show a name only when it is *Always* or
+  *Hover*. A player sees *Always* and *Hover* names, and *Owner*, *Owner Hover* or
+  *Control* names of tokens they own. A GM sees every name except in public cards.
+  Combatants owned by a player are always named.
+- If a module or hook cancels the turn change, the macro warns that the turn did
+  not advance and announces nothing.
+- Running the macro twice quickly advances only once.
+
+### Configuration
+Edit `CFG` at the top of the macro:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `startIfNotStarted` | `true` | start the encounter instead of refusing (GM only) |
+| `announce` | `"notification"` | `"notification"`, `"chat"` or `"none"` |
+| `whisperGM` | `false` | chat mode only: whisper the card to the GMs |
+
+### Who can end a turn
+Core's rule, which this macro follows:
+
+- A GM may advance any turn.
+- A player may advance while their own creature has the turn — the same rule the
+  core Combat Tracker's **End Turn** button uses.
+- Starting the encounter is a GM action.
+
+Do not test *OWNER* on the Combat document: it has no ownership field, so that
+test is always false for players. Test the current combatant instead
+(`combatant.players`, or `combatant.testUserPermission(user, "OWNER")`, which
+follows the combatant's actor).
+
+`game.combat` is "the currently viewed Combat encounter". It can be empty, or an
+unstarted encounter while another one runs on the scene. The macros use
+`game.combat` when it has started; otherwise they use the started encounter on
+the current scene. Encounters on other scenes are never used. A GM who ends a
+turn or starts the encounter also marks it active.
+
+---
+
+## End Combat (end-combat.js)
+
+GM only. Foundry v11–v14.
+
+- One confirm dialog (DialogV2 on v12+, classic Dialog on v11), which shows how
+  many defeated NPC tokens will be deleted.
+- `deleteCombat` (default `true`) deletes the encounter; every client resets on
+  the delete. With `false` the encounter is kept: round goes to 0,
+  `Combat#resetAll()` clears initiative and resets the turn, and the
+  `flags.world.combatMasterReset` flag tells clients to reset.
+- Cleanup acts on the encounter's own scene. Targets are released only when that
+  scene is on the canvas.
+- Defeated tokens are removed only for this encounter's NPC combatants with HP
+  max above 0, at 0 HP or marked defeated, and not owned by a player.
+  **This cannot be undone.**
+- `Combat#endCombat()` is not used, because it asks again and always deletes the
+  encounter.
+- Works without Combat master loaded; its state is reset only if present.
+
+---
+
+## Combat master (combat-master.js)
+
+Foundry v11–v14. ApplicationV2 window on v12+ (no deprecation warnings on v13+),
+classic Dialog on v11. On v12+ close it with the header ✕.
+
+- Tracks action, bonus action, reaction and movement for the current combatant.
+- Movement is counted on every client. v13+ follows the real measured path
+  (through the `moveToken` hook), including Ctrl+Z undo. v11/v12 measure a
+  straight line from a per-client position cache.
+- The movement budget uses the creature's fastest speed. A **Dash** toggle
+  doubles it. The ± buttons step by one grid square in the scene's units.
+- **Automatic slots** (`CFG.autoMarkSlots`, default on): during a started
+  encounter the Action / Bonus / Reaction slot is marked as soon as something
+  is used. It works from the sheet, the Cast tile, the Features panel, and the
+  weapon macro. The slot follows the activation type (Shield = Reaction, Healing
+  Word = Bonus, a weapon attack = Action). Opportunity attacks rolled from the
+  opportunity-attacks card count as the Reaction. It reads chat messages, so the
+  GM's and the player's windows agree. Attack and damage roll messages do not
+  mark anything, so one use marks one slot. Outside combat nothing is marked,
+  because nothing would reset it. Dash is still a manual toggle (it may be an
+  action or a Cunning Action bonus action). Click a slot to correct it.
+- **Target panel**: lists your current targets (targets belong to the user, so
+  this is what Attack and Cast will use). Each row shows the distance from the
+  window's token (closest squares), the disposition colour, a health bar, and AC
+  for the GM and the target's owners only. The health bar has no numbers, for
+  anyone: green, amber at half or less, red at a quarter or less, grey at 0. Its
+  fill moves in 10% steps, so hit points cannot be worked out from its width.
+  Click a target to pan to it; ✕ untargets it,
+  **Clear** untargets all. Hidden or unnamed tokens show as *Unknown creature*
+  to players. It updates when targets change or tokens move. **Post** adds the
+  targets to the chat summary without HP or AC.
+- **Features**: limited-use features (Second Wind, Action Surge, Rage, Channel
+  Divinity, Ki / Focus points, …) with uses left, activation and recovery
+  period. **Use** runs the system's own item workflow, exactly like the sheet:
+  uses are spent, healing and chat cards happen, and the matching Action /
+  Bonus / Reaction slot is marked used (`CFG.autoMarkSlots`). A cancelled
+  dialog leaves the slot free. If that slot is already used, the button turns
+  amber but still works. Click a pip (or −/+ for features with more than 6
+  uses) to fix the count by hand. Only owners and the GM can use or change them.
+  `CFG.featureFilter: "active"` also lists unlimited action / bonus / reaction
+  features. `CFG.featureTypes` picks the item types (default `["feat"]`).
+- The **Cast** tile is greyed out and disabled ("No spells") when the shown
+  actor has no spell items. It re-enables as soon as a spell is added.
+- **Spell slots**: in the same panel, one row per slot level the actor has
+  (1st–9th) plus Pact Magic with its slot level. Pips show slots left (−/+ above
+  6). Click to spend or restore a slot; casting through Cast or the sheet
+  updates it live. Owners and the GM only.
+- **Death saves**: a character at 0 HP (or with leftover marks) gets a death-save
+  panel above the action slots. **Roll death save** calls the system's
+  `rollDeathSave`, so nat 1, nat 20 and stabilising follow the 5e rules. Click a
+  success or failure mark to set it by hand; **Clear** resets both. Only owners
+  and the GM can change them. `CFG.deathSaveTypes` picks the actor types
+  (default `["character"]`). The chat summary shows the marks too.
+- Names: players see *Unknown creature* for hidden combatants, Secret-disposition
+  tokens, and tokens whose Display Name isn't *Hover* or *Always*. Owners and the
+  GM see real names, except in chat posts, where the GM is masked too.
+- The chat summary follows the roll mode (v11–v13) or the message visibility mode
+  (v14).
+- Tiles launch the companion macros (Attack, Cast, Save, …) and pass the actor
+  through a 5-second hint. The status line says "Started X." because Foundry does
+  not wait for a script macro to finish. Macros you cannot run are skipped, and
+  the built-in Save is used instead.
+- There is no Opportunity tile. The GM switches the watcher on and off by running
+  `opportunity-attacks` from the macro directory or the hotbar. Its names stay
+  reserved (`CFG.reservedMacroNames`), so the Attack tile never runs it by mistake.
+- State is per client and not synced. It resets on a turn start, when the
+  encounter is deleted, or on the end-combat reset flag.
+
+### Installing the linked macros (GM/install-combat-macros.js)
+
+Tiles whose macro cannot be found show **Macro not found**. To fix them all at
+once, a GM pastes `GM/install-combat-macros.js` into a Script macro and runs it.
+
+- It lists each linked macro as *Missing*, *Installed (up to date)* or
+  *Installed (differs from bundle)*.
+- Missing macros are created in a **Combat master** folder, using the exact
+  name Combat master looks for.
+- With **Let players run the player macros** on, player macros get default
+  ownership *Observer*. `opportunity-attacks` is installed too, GM only; it has
+  no tile, so drag it to the GM's hotbar.
+- **Replace macros that differ** is off by default, because it overwrites edits.
+- Players also need the core **Use Script Macros** permission. The installer
+  warns when it is missing, but does not change it.
+
+The installer is generated. After editing any bundled macro, rebuild it:
+
+```
+node tools/build-installer.mjs
+```
+
+---
+
+## Opportunity attacks (opportunity-attacks.js)
+
+GM only. The active GM runs it once per session (and again after a reload so the
+chat buttons work). Re-running applies edits without a reload. The active GM
+must be viewing the scene.
+
+- v13+ checks the whole path square by square, so leaving reach mid-move
+  triggers even if the token ends back inside. Teleports and undo are ignored.
+  v11/v12 check start → end only.
+- Reach comes from reach weapons only; creature size does not add reach. Reach is
+  converted on metre scenes (×0.3); unknown units are treated as feet.
+- Skips dead or incapacitated attackers, attackers whose reaction is marked used,
+  and disengaged movers (status or effect based; dnd5e itself does not track
+  these).
+- Prompt cards are whispered to the GMs and show reach in ft (plus metres when
+  converted).
+
+## Cast spell (cast-spell.js)
+
+dnd5e 2.x–5.x (5.1+ uses `system.method` / `system.prepared`).
+
+- Uses the Combat master hint if it is under 5 seconds old, else the single
+  selected token, else your assigned character. Several selected tokens stop the
+  macro with a warning.
+- Asks before casting an unprepared or slotless spell.
+- Enter in the search box casts the first match.
+- No scene is needed.
+
+## Saving throws (roll-saving-throw.js)
+
+- Uses `rollSavingThrow` on dnd5e 4.1+ and `rollAbilitySave` on 4.0 and earlier.
+- Each unlinked token rolls separately; a linked actor rolls once.
+- `CFG.fastForward` (default `false`) skips each actor's roll dialog.
+- Offers a Concentration save when the system supports it.
+- Cancelled rolls are counted separately.

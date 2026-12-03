@@ -1,0 +1,127 @@
+Foundry Macros - GitHub release and online server install
+==========================================================
+
+Prepared: 2026-12-03
+Repository folder: C:\Users\hathk\Documents\Default Project\foundry-macros
+
+Status
+------
+Release packaging is ready:
+
+  dist/release/module.json            release manifest
+  dist/release/foundry-macros.zip     module zip with module.json at its root
+  .github/workflows/release.yml       builds and publishes assets on tag push
+
+The module was not pushed to GitHub. This machine has no GitHub repository,
+no GitHub CLI, and no GitHub token.
+
+Important
+---------
+The GitHub repository must be public. A private repository cannot serve the
+manifest or zip to a Foundry server.
+
+Publishing makes the repository publicly visible. Check the visibility before
+you push.
+
+Prerequisites
+-------------
+- A GitHub account.
+- Git installed.
+- Git identity configured.
+
+If Git identity is not set, run:
+
+  git config --global user.name "Your Name"
+  git config --global user.email "you@example.com"
+
+Publish
+-------
+Run these commands in PowerShell from:
+
+  C:\Users\hathk\Documents\Default Project\foundry-macros
+
+Commands:
+
+  $env:MODULE_REPO="YOUR-NAME/foundry-macros"
+  node tools/build-module.mjs
+
+  git init
+  git add .
+  git commit -m "Foundry Macros 1.0.0"
+  git branch -M main
+  git remote add origin https://github.com/YOUR-NAME/foundry-macros.git
+  git push -u origin main
+
+  git tag 1.0.0
+  git push origin 1.0.0
+
+Replace YOUR-NAME with your GitHub username.
+
+The tag must equal the "version" value in module-src/module.json. It is 1.0.0
+now. The release workflow checks this and fails if they differ.
+
+GitHub Actions builds the assets and attaches both files to the release:
+
+  module.json
+  foundry-macros.zip
+
+If GitHub Actions is unavailable, create release 1.0.0 by hand and upload
+those two files from dist/release.
+
+Install on an online Foundry server
+-----------------------------------
+In Foundry:
+
+  Game Setup -> Add-on Modules -> Install Module -> Manifest URL
+
+Paste:
+
+  https://github.com/YOUR-NAME/foundry-macros/releases/latest/download/module.json
+
+Then enable "Foundry Macros" in Manage Modules and log in as the active GM.
+Confirm the install dialog. Macros are created in the "Foundry Macros" folder.
+
+Installing from a folder instead
+--------------------------------
+Copy dist/foundry-macros into the server's Data/modules folder, restart
+Foundry, enable the module, and log in as the active GM.
+
+Updating later
+--------------
+1. Edit the macros or module source.
+2. Increase "version" in module-src/module.json.
+3. Rebuild with:
+
+   $env:MODULE_REPO="YOUR-NAME/foundry-macros"
+   node tools/build-module.mjs
+
+4. Commit and push the changes.
+5. Create and push a tag equal to the new version, for example:
+
+   git tag 1.1.0
+   git push origin 1.1.0
+
+Foundry compares the version in the latest manifest with the installed one.
+The module prompts the GM to install the new bundle.
+
+Manual build without a repository URL
+-------------------------------------
+The build still works with placeholder URLs:
+
+  node tools/build-module.mjs
+
+It prints a warning, and module.json contains OWNER/REPO. Use this only for
+local folder installs. Set MODULE_REPO before publishing.
+
+Files
+-----
+README.md                          project overview and macro documentation
+module-src/                        module source
+module-src/module.json             module manifest source
+module-src/scripts/main.js         module installer
+tools/macros.mjs                   shared macro catalogue
+tools/build-module.mjs             module and release builder
+tools/build-installer.mjs          rebuilds GM/install-combat-macros.js
+dist/foundry-macros/               installable module folder
+dist/release/                      GitHub release assets
+.github/workflows/release.yml      release workflow

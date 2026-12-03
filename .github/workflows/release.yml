@@ -1,0 +1,38 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Check tag matches module version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          node -e "const v = require('./module-src/module.json').version; if (process.env.TAG !== v) { console.error('Tag ' + process.env.TAG + ' does not match module version ' + v); process.exit(1); }"
+
+      - name: Build module
+        env:
+          MODULE_REPO: ${{ github.repository }}
+        run: node tools/build-module.mjs
+
+      - name: Publish release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/release/module.json
+            dist/release/foundry-macros.zip
+          fail_on_unmatched_files: true
