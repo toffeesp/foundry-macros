@@ -6,6 +6,12 @@
      • Action economy tracker: action / bonus action / reaction / free object
        interaction / movement, with automatic movement measurement and an
        automatic reset when a combatant's turn begins.
+     • Available panel: each Action / Bonus / Reaction box shows how many
+       options are left, and the tabs below list them: equipped weapons,
+       prepared spells with a slot left, features with uses left, consumables
+       in stock, plus standard actions (Dash, Dodge, ... ; Cunning Action adds
+       bonus Dash / Disengage / Hide; a melee weapon adds Opportunity Attack).
+       Click one to use it. Weapons go through the weapon macro, preselected.
      • Target panel: this user's current targets, with distance from the
        window's token, disposition, a health bar without numbers, and AC for
        the GM and owners. Click a
@@ -26,7 +32,9 @@
      • Turn control: "End turn" advances the combat tracker (Combat#nextTurn),
        so turn hooks and modules fire normally. Starts the encounter if needed.
      • Launchers for the other player macros, run by name from the macro
-       directory: weapon attack, cast spell, saving throw and target picker.
+       directory: weapon attack, cast spell and saving throw, plus built-in
+       Skill and Ability check tiles. The target picker is the "Pick target"
+       button in the Target panel at the top.
        The opportunity-attack watcher is not a tile: the GM switches it on by
        running opportunity-attacks.js directly.
 
@@ -89,6 +97,9 @@
     featureTypes: ["feat"],     // item types listed in the Features panel
     featureFilter: "limited",   // "limited" = only features with uses; "active" = also any action/bonus/reaction feature
     autoMarkSlots: true,        // mark action / bonus / reaction when a spell, feature, item or attack is used in combat
+    // Standard actions offered in the Action tab (clicking one marks the slot).
+    standardActions: ["Dash", "Disengage", "Dodge", "Help", "Hide", "Ready", "Search", "Use an Object"],
+    announceStandard: true,     // post "X takes the Dodge action." to chat
     macroNames: {
       attack: ["weapon-attack-damage", "Weapon Attack & Damage", "Attack"],
       cast: ["cast-spell", "Cast a spell", "Cast Spell"],
@@ -175,8 +186,27 @@
       unavailable: (entry) =>
         entry && !entry.actor.items?.some?.((i) => i.type === "spell") ? `${entry.actor.name} has no spells` : ""
     },
+    {
+      id: "skill",
+      label: "Skill",
+      icon: "fa-person-running",
+      hint: "Skill check (Athletics, Stealth, …)",
+      builtInOnly: true,
+      unavailableHint: "No actor",
+      unavailable: (entry) => (entry ? "" : "Select a token or assign a character first")
+    },
+    {
+      id: "ability",
+      label: "Ability",
+      icon: "fa-dumbbell",
+      hint: "Ability check (Str, Dex, …)",
+      builtInOnly: true,
+      unavailableHint: "No actor",
+      unavailable: (entry) => (entry ? "" : "Select a token or assign a character first")
+    },
     { id: "save", label: "Save", icon: "fa-shield-halved", hint: "Saving throw for selected tokens" },
-    { id: "target", label: "Target", icon: "fa-crosshairs", hint: "Click a token to target it" }
+    // Not a grid tile: shown as "Pick target" in the Target panel at the top.
+    { id: "target", label: "Target", icon: "fa-crosshairs", hint: "Click a token to target it", placement: "top" }
   ];
 
   let view = "hub";
@@ -236,7 +266,10 @@
   // right before a launch: consumers honour the hint for 5 seconds, so hotbar
   // runs keep using the user's own selection. UUIDs keep unlinked tokens
   // pointing at their synthetic actor instead of the base actor.
-  function publishActiveActor(entry) {
+  // `extra` carries per-launch requests: { itemId } makes the weapon macro
+  // attack with that weapon straight away, { slot } tells it which slot the
+  // attack spends ("reaction" for an opportunity attack).
+  function publishActiveActor(entry, extra = {}) {
     if (!entry) {
       game[ACTOR_KEY] = null;
       return entry;
@@ -250,6 +283,7 @@
       tokenId: entry.tokenId ?? null,
       name: entry.actor.name,
       combatId: activeCombat()?.id ?? null,
+      ...extra,
       at: Date.now()
     };
 
@@ -713,9 +747,138 @@
     ui.notifications.info(`Rolled ${ability.toUpperCase()} save for ${rolled} actor(s)${tail}.`);
   }
 
-  // Launchers that still work without their companion macro.
+  /* ------------------------ skill and ability checks ------------------------ */
+  // Built in, for the actor the window shows. The system's own roll runs, so
+  // its advantage / situational-bonus dialog and any module hooks apply.
+  // dnd5e 4.1+ takes config objects (rollSkill({ skill }),
+  // rollAbilityCheck({ ability })); older versions take the key
+  // (rollSkill(key), rollAbilityTest(key)).
+
+  const localize = (s) => game.i18n?.localize?.(s) ?? s;
+  const signedMod = (n) => `${n >= 0 ? "+" : "−"}${Math.abs(n)}`;
+
+  function abilityAbbr(key) {
+    const entry = CONFIG?.DND5E?.abilities?.[key];
+    const raw = typeof entry === "string" ? key : entry?.abbreviation ?? key;
+    const text = localize(raw);
+    return text ? text.charAt(0).toUpperCase() + text.slice(1) : "";
+  }
+
+  function skillChoices(actor) {
+    const skills = actor?.system?.skills ?? {};
+    const config = CONFIG?.DND5E?.skills ?? {};
+    return Object.keys(skills).map((key) => {
+      const entry = config[key];
+      const name = localize(typeof entry === "string" ? entry : entry?.label ?? key);
+      const ability = skills[key]?.ability ?? entry?.ability ?? "";
+      const total = Number(skills[key]?.total ?? skills[key]?.mod);
+      const abbr = ability ? ` (${abilityAbbr(ability)})` : "";
+      return { key, name, label: `${name}${abbr}${Number.isFinite(total) ? `  ${signedMod(total)}` : ""}` };
+    }).sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  function abilityChoices(actor) {
+    const abilities = actor?.system?.abilities ?? {};
+    const config = CONFIG?.DND5E?.abilities ?? {};
+    const keys = Object.keys(config).length ? Object.keys(config) : ABILITY_KEYS;
+    return keys.filter((key) => key in abilities).map((key) => {
+      const entry = config[key];
+      const name = localize(typeof entry === "string" ? entry : entry?.label ?? key);
+      const mod = Number(abilities[key]?.mod);
+      return { key, name, label: `${name}${Number.isFinite(mod) ? `  ${signedMod(mod)}` : ""}` };
+    });
+  }
+
+  // One dropdown, Roll / Cancel. Resolves to the chosen key or null.
+  function pickFromList({ title, label, choices, selected }) {
+    const options = choices
+      .map((c) => `<option value="${esc(c.key)}"${c.key === selected ? " selected" : ""}>${esc(c.label)}</option>`)
+      .join("");
+    const content = `
+      <div class="form-group">
+        <label>${esc(label)}</label>
+        <div class="form-fields"><select name="pick">${options}</select></div>
+      </div>`;
+    const valid = (v) => (choices.some((c) => c.key === v) ? v : null);
+
+    const DV2 = foundry.applications?.api?.DialogV2;
+    if (DV2 && typeof DV2.wait === "function") {
+      return Promise.resolve(DV2.wait({
+        window: { title },
+        content,
+        buttons: [
+          {
+            action: "ok",
+            label: "Roll",
+            default: true,
+            callback: (event, button, dialog) => {
+              const root = button?.form ?? dialog?.element ?? dialog;
+              return root?.querySelector?.('select[name="pick"]')?.value ?? null;
+            }
+          },
+          { action: "cancel", label: "Cancel", callback: () => null }
+        ],
+        rejectClose: false
+      })).then(valid);
+    }
+
+    return new Promise((resolve) => {
+      new Dialog({
+        title,
+        content,
+        buttons: {
+          ok: {
+            label: "Roll",
+            callback: (root) => {
+              const sel = typeof root?.find === "function"
+                ? root.find('select[name="pick"]')[0]
+                : root?.querySelector?.('select[name="pick"]');
+              resolve(valid(sel?.value ?? null));
+            }
+          },
+          cancel: { label: "Cancel", callback: () => resolve(null) }
+        },
+        default: "ok",
+        close: () => resolve(null)
+      }).render(true);
+    });
+  }
+
+  async function runBuiltInCheck(entry, kind) {
+    const actor = entry?.actor;
+    if (!actor) return ui.notifications.warn("Select a token or assign a character first.");
+    if (!actor.isOwner) return ui.notifications.warn(`You do not own ${actor.name}.`);
+
+    const isSkill = kind === "skill";
+    const choices = isSkill ? skillChoices(actor) : abilityChoices(actor);
+    if (!choices.length) return ui.notifications.warn(`${actor.name} has no ${isSkill ? "skills" : "abilities"}.`);
+
+    const memoKey = isSkill ? "__cmLastSkill" : "__cmLastAbility";
+    const key = await pickFromList({
+      title: `${isSkill ? "Skill" : "Ability"} check — ${actor.name}`,
+      label: isSkill ? "Skill" : "Ability",
+      choices,
+      selected: game[memoKey]
+    });
+    if (!key) return;
+    game[memoKey] = key;
+
+    const modern = typeof actor.rollAbilityCheck === "function";
+    if (isSkill) {
+      if (typeof actor.rollSkill !== "function") throw new Error("This system version cannot roll skill checks.");
+      return modern ? actor.rollSkill({ skill: key }) : actor.rollSkill(key);
+    }
+    if (modern) return actor.rollAbilityCheck({ ability: key });
+    if (typeof actor.rollAbilityTest === "function") return actor.rollAbilityTest(key);
+    throw new Error("This system version cannot roll ability checks.");
+  }
+
+  // Launchers that still work without their companion macro. Skill and
+  // Ability have no companion macro at all (builtInOnly).
   const BUILT_IN = {
-    save: { hint: "Built in", run: runBuiltInSave }
+    save: { hint: "Built in", run: runBuiltInSave },
+    skill: { hint: "Built in", run: (entry) => runBuiltInCheck(entry, "skill") },
+    ability: { hint: "Built in", run: (entry) => runBuiltInCheck(entry, "ability") }
   };
 
   /* --------------------------- death saving throws -------------------------- */
@@ -864,10 +1027,8 @@
     // Templates and self-targeted healing follow the window's token.
     await selectActiveToken(entry);
 
-    let result;
-    if (typeof item.use === "function") result = await item.use();
-    else if (typeof item.roll === "function") result = await item.roll();
-    else return ui.notifications.warn("This system version cannot use items from here.");
+    const result = await useItemActivity(item, null);
+    if (result === false) return ui.notifications.warn("This system version cannot use items from here.");
 
     // A cancelled usage dialog resolves to nothing: keep the slot free.
     if (!result) return;
@@ -906,6 +1067,248 @@
     if (!slot) return;
     const v = Math.max(0, Math.min(slot.max, Math.round(Number(value) || 0)));
     await actor.update({ [`system.spells.${key}.value`]: v });
+  }
+
+  /* ------------------------- available options ---------------------------- */
+  // What the actor can do with each slot right now: its items (by the
+  // activation type of each activity on 4.x+, of the item on 2.x / 3.x) plus
+  // the standard actions everyone has. Only usable things are listed:
+  // equipped weapons and gear, prepared spells with a slot left (cantrips,
+  // at-will and innate spells always), features with uses left, consumables
+  // in stock.
+
+  const OPTION_ITEM_TYPES = ["weapon", "spell", "feat", "consumable", "equipment"];
+  const KIND_ORDER = { weapon: 0, spell: 1, feat: 2, consumable: 3, equipment: 4, standard: 5 };
+
+  // dnd5e 4.x warns unless Item5e#use gets { legacy: false }; 5.x dropped the
+  // legacy path, 2.x / 3.x take (config, options).
+  function sysNewer(v) {
+    const version = String(game.system?.version ?? "0");
+    const isNewer = foundry.utils?.isNewerVersion;
+    return typeof isNewer === "function" ? isNewer(version, v) : parseFloat(version) > parseFloat(v);
+  }
+  const itemUseConfig = () => (sysNewer("3.99") && !sysNewer("4.99") ? { legacy: false } : {});
+
+  // Runs one activity (4.x+) or the whole item. Resolves to the system's
+  // result (falsy when the usage dialog was cancelled), or false when the
+  // item cannot be used from a macro.
+  async function useItemActivity(item, activityId) {
+    const activity = activityId ? item.system?.activities?.get?.(activityId) ?? null : null;
+    if (activity && typeof activity.use === "function") return (await activity.use()) ?? null;
+    if (typeof item.use === "function") return (await item.use(itemUseConfig())) ?? null;
+    if (typeof item.roll === "function") return (await item.roll()) ?? null;
+    return false;
+  }
+
+  // [{ type, activityId }] per activation type. Several activities of the same
+  // type collapse to the item, so the system asks which one to use.
+  function itemActivations(item) {
+    const acts = item.system?.activities;
+    let list = [];
+    try {
+      list = acts ? (typeof acts.values === "function" ? [...acts.values()] : Object.values(acts)) : [];
+    } catch {
+      list = [];
+    }
+    if (!list.length) {
+      const t = String(item.system?.activation?.type ?? "");
+      return t ? [{ type: t, activityId: null }] : [];
+    }
+
+    const byType = new Map();
+    for (const a of list) {
+      const t = String(a?.activation?.type ?? "");
+      if (!t) continue;
+      byType.set(t, byType.has(t) ? null : a.id);
+    }
+    return [...byType].map(([type, activityId]) => ({ type, activityId }));
+  }
+
+  // Same rules as cast-spell.js: 5.1+ uses system.method / system.prepared,
+  // older versions system.preparation.
+  function spellMethod(sp) {
+    const sys = sp.system ?? {};
+    if (typeof sys.method === "string") return sys.method || "spell";
+    return sys.preparation?.mode || "prepared";
+  }
+
+  function spellUnprepared(sp) {
+    const sys = sp.system ?? {};
+    if (!(Number(sys.level) > 0)) return false;
+    if (typeof sys.method === "string") {
+      const canPrepare = typeof sys.canPrepare === "boolean"
+        ? sys.canPrepare
+        : !!CONFIG.DND5E?.spellcasting?.[sys.method]?.prepares;
+      const unprepared = CONFIG.DND5E?.spellPreparationStates?.unprepared?.value ?? 0;
+      return canPrepare && Number(sys.prepared) === unprepared;
+    }
+    return sys.preparation?.mode === "prepared" && !sys.preparation?.prepared;
+  }
+
+  function hasSlotFor(actor, level) {
+    const spells = actor.system?.spells ?? {};
+    for (let l = level; l <= 9; l++) {
+      const s = spells[`spell${l}`];
+      if (Number(s?.max) > 0 && Number(s?.value) > 0) return true;
+    }
+    const pact = spells.pact;
+    return Number(pact?.value) > 0 && Number(pact?.level) >= level;
+  }
+
+  function spellCastable(actor, sp) {
+    const level = Number(sp.system?.level) || 0;
+    if (!level) return true;
+    if (spellUnprepared(sp)) return false;
+    const method = spellMethod(sp);
+    if (method === "atwill" || method === "innate") return true;
+    if (method === "ritual") return false;
+    return hasSlotFor(actor, level);
+  }
+
+  function itemAvailable(actor, item) {
+    const sys = item.system ?? {};
+    if ((item.type === "weapon" || item.type === "equipment") && sys.equipped === false) return false;
+
+    const qty = Number(sys.quantity);
+    if (item.type === "consumable" && Number.isFinite(qty) && qty <= 0) return false;
+
+    const uses = featureUses(item);
+    // An empty consumable with more in the stack opens the next one.
+    if (uses && uses.value <= 0 && !(item.type === "consumable" && qty > 1)) return false;
+
+    return item.type === "spell" ? spellCastable(actor, item) : true;
+  }
+
+  function optionTag(item) {
+    const sys = item.system ?? {};
+    if (item.type === "spell") {
+      const level = Number(sys.level) || 0;
+      if (!level) return "Cantrip";
+      const method = spellMethod(item);
+      const extra = method === "pact" ? " · Pact" : method === "atwill" ? " · At will" : method === "innate" ? " · Innate" : "";
+      return `${ORDINAL[level] ?? level}${extra}`;
+    }
+    const uses = featureUses(item);
+    const usesText = uses ? ` · ${uses.value}/${uses.max}` : "";
+    if (item.type === "weapon") return `Weapon${usesText}`;
+    if (item.type === "feat") return `Feature${usesText}`;
+    const qty = Number(sys.quantity);
+    return `Item${Number.isFinite(qty) && qty > 1 ? ` ×${qty}` : ""}${usesText}`;
+  }
+
+  const hasItemNamed = (actor, re) => actor.items?.some?.((i) => re.test(i.name ?? ""));
+
+  function hasMeleeWeapon(actor) {
+    return actor.items?.some?.((i) => {
+      if (i.type !== "weapon" || i.system?.equipped === false) return false;
+      const t = firstActivity(i)?.attack?.type?.value;
+      if (t) return t === "melee";
+      if (i.system?.actionType) return i.system.actionType === "mwak";
+      return !/R$/.test(String(i.system?.type?.value ?? i.system?.weaponType ?? ""));
+    });
+  }
+
+  // Standard options everyone has. Cunning Action adds Dash / Disengage /
+  // Hide as bonus actions.
+  function standardOptions(actor) {
+    const out = { action: [...(CFG.standardActions ?? [])], bonus: [], reaction: [] };
+    if (hasItemNamed(actor, /cunning action/i)) out.bonus.push("Dash", "Disengage", "Hide");
+    if (hasMeleeWeapon(actor)) out.reaction.push("Opportunity Attack");
+    return out;
+  }
+
+  // Cached per render so a click resolves the exact option it was drawn from.
+  let optionCache = new Map();
+
+  function availableOptions(actor) {
+    const groups = { action: [], bonus: [], reaction: [] };
+    if (!actor?.items) return groups;
+
+    for (const item of actor.items) {
+      if (!OPTION_ITEM_TYPES.includes(item.type)) continue;
+      const activations = itemActivations(item).filter((a) => FEATURE_SLOTS.includes(a.type));
+      if (!activations.length || !itemAvailable(actor, item)) continue;
+      for (const { type, activityId } of activations) {
+        groups[type].push({
+          key: `${type}:${item.id}:${activityId ?? ""}`,
+          slot: type,
+          kind: item.type,
+          itemId: item.id,
+          activityId,
+          name: item.name,
+          img: item.img,
+          tag: optionTag(item),
+          level: Number(item.system?.level) || 0
+        });
+      }
+    }
+
+    for (const slot of FEATURE_SLOTS) {
+      groups[slot].sort((a, b) =>
+        (KIND_ORDER[a.kind] ?? 9) - (KIND_ORDER[b.kind] ?? 9)
+        || a.level - b.level
+        || a.name.localeCompare(b.name));
+    }
+    return groups;
+  }
+
+  // Standard actions: mark the slot (Dash also doubles movement) and, when
+  // CFG.announceStandard is on, tell the table in chat.
+  async function takeStandard(entry, slot, name) {
+    const st = getState(entry.key);
+    st[slot] = true;
+    if (/^dash$/i.test(name)) st.dash = true;
+    const slotName = SLOTS.find((s) => s.id === slot)?.label ?? slot;
+    lastStatus = `${slotName} used: ${name}.`;
+
+    if (!CFG.announceStandard) return;
+    const who = entry.combatant ? label(entry.combatant, true) : entry.actor.name;
+    const how = slot === "action" ? "" : slot === "bonus" ? " as a bonus action" : " as a reaction";
+    try {
+      await ChatMessage.create(applyMessageMode({
+        speaker: ChatMessage.getSpeaker({ actor: entry.actor }),
+        content: `<p><strong>${esc(who)}</strong> takes the <strong>${esc(name)}</strong> action${how}.</p>`
+      }));
+    } catch (err) {
+      console.warn("combat-master | standard action message failed:", err);
+    }
+  }
+
+  async function useOption(entry, key) {
+    const opt = optionCache.get(key);
+    if (!opt) return;
+    if (!entry.actor.isOwner) return ui.notifications.warn("You do not own this creature.");
+
+    if (opt.kind === "standard") {
+      if (opt.name === "Opportunity Attack") {
+        if (resolveMacro("attack")) return launch("attack", { slot: "reaction" });
+        getState(entry.key).reaction = true;
+        return ui.notifications.info("Reaction marked. Roll the attack from the sheet.");
+      }
+      return takeStandard(entry, opt.slot, opt.name);
+    }
+
+    const item = entry.actor.items?.get?.(opt.itemId);
+    if (!item) return ui.notifications.warn("That item no longer exists.");
+
+    // Weapon attacks go through the weapon macro, preselected, so they get
+    // its hit / damage / apply card. The macro stamps the slot on the card.
+    if (opt.kind === "weapon" && resolveMacro("attack")) {
+      return launch("attack", { itemId: item.id, slot: opt.slot });
+    }
+
+    // launch() keeps its own busy flag, so only the direct use sets it here.
+    busy = "option";
+    render();
+    try {
+      await selectActiveToken(entry);
+      const result = await useItemActivity(item, opt.activityId);
+      if (result === false) ui.notifications.warn("This system version cannot use items from here.");
+      // In combat the usage card marks the slot (see onChatMessageCreated).
+    } finally {
+      busy = null;
+      render();
+    }
   }
 
   async function setFeatureUses(actor, itemId, value) {
@@ -985,6 +1388,58 @@
     .wpn-cm-action { --slot: var(--cm-action); }
     .wpn-cm-bonus { --slot: var(--cm-bonus); }
     .wpn-cm-reaction { --slot: var(--cm-reaction); }
+
+    .wpn-cm-avail {
+      display: flex; flex-direction: column; gap: 8px;
+      padding: 10px 12px; background: rgba(0, 0, 0, .03);
+      border: 1px solid rgba(0, 0, 0, .14); border-radius: 5px;
+    }
+    .wpn-cm-avail-tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+    .wpn-cm-avail-tab {
+      display: flex; align-items: center; justify-content: center; gap: 6px;
+      height: auto; min-height: 28px; padding: 4px 8px; margin: 0;
+      font-family: inherit; font-size: .84em; font-weight: 700; color: inherit; cursor: pointer;
+      background: transparent; border: 1px solid rgba(0, 0, 0, .14); border-radius: 4px;
+      box-shadow: inset 0 -2px 0 transparent;
+    }
+    .wpn-cm-avail-tab:hover { background: rgba(0, 0, 0, .05); }
+    .wpn-cm-avail-tab:focus-visible { outline: 2px solid #7a5c2e; outline-offset: -2px; }
+    .wpn-cm-avail-tab.is-active { background: rgba(0, 0, 0, .06); box-shadow: inset 0 -3px 0 var(--slot); }
+    .wpn-cm-avail-tab.is-used { opacity: .6; }
+    .wpn-cm-avail-count {
+      min-width: 18px; padding: 0 5px; border-radius: 999px;
+      font-size: .9em; background: rgba(0, 0, 0, .08); font-variant-numeric: tabular-nums;
+    }
+    .wpn-cm-avail-used {
+      display: flex; align-items: center; gap: 6px; margin: 0;
+      font-size: .82em; color: #94660d;
+    }
+    .wpn-cm-avail.is-spent .wpn-cm-opts, .wpn-cm-avail.is-spent .wpn-cm-chips { opacity: .6; }
+    .wpn-cm-avail-none { margin: 0; font-size: .84em; opacity: .65; }
+    .wpn-cm-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .wpn-cm-chip {
+      flex: 0 0 auto; width: auto; height: auto; min-height: 24px; padding: 2px 10px; margin: 0;
+      font-family: inherit; font-size: .8em; line-height: 1.2; color: inherit; cursor: pointer;
+      background: rgba(0, 0, 0, .05); border: 1px solid rgba(0, 0, 0, .16); border-radius: 999px;
+    }
+    .wpn-cm-chip:hover:not(:disabled) { background: rgba(0, 0, 0, .1); }
+    .wpn-cm-chip:focus-visible { outline: 2px solid #7a5c2e; outline-offset: -2px; }
+    .wpn-cm-opts { display: flex; flex-direction: column; gap: 4px; max-height: 230px; overflow-y: auto; }
+    .wpn-cm-opt {
+      display: flex; align-items: center; gap: 9px; width: 100%;
+      height: auto; min-height: 0; padding: 5px 8px 5px 6px; margin: 0;
+      font-family: inherit; font-size: inherit; color: inherit; text-align: left; cursor: pointer;
+      background: rgba(0, 0, 0, .04); border: 1px solid transparent; border-radius: 4px;
+    }
+    .wpn-cm-opt:hover:not(:disabled) { background: rgba(0, 0, 0, .08); border-color: rgba(0, 0, 0, .14); }
+    .wpn-cm-opt:focus-visible { outline: 2px solid #7a5c2e; outline-offset: -2px; }
+    .wpn-cm-opt:disabled { cursor: default; opacity: .6; }
+    .wpn-cm-opt-img {
+      width: 26px; height: 26px; flex: 0 0 26px; object-fit: cover;
+      border: 1px solid rgba(0, 0, 0, .18); border-radius: 4px; background: rgba(0, 0, 0, .05);
+    }
+    .wpn-cm-opt-name { flex: 1 1 auto; min-width: 0; font-weight: 600; font-size: .9em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .wpn-cm-opt-tag { flex: 0 0 auto; font-size: .76em; opacity: .7; white-space: nowrap; }
 
     .wpn-cm-free {
       display: flex; align-items: center; gap: 8px; width: 100%;
@@ -1221,6 +1676,16 @@
       text-transform: uppercase; letter-spacing: .05em; opacity: .65;
     }
     .wpn-cm-targets-none { margin: 0; font-size: .84em; opacity: .65; }
+    .wpn-cm-targets-actions { display: flex; align-items: center; gap: 6px; }
+    .wpn-cm-targets button.wpn-cm-target-pick {
+      display: inline-flex; align-items: center; gap: 5px;
+      min-height: 26px; padding: 2px 10px; font-weight: 700;
+      background: rgba(122, 92, 46, .16); border-color: rgba(122, 92, 46, .45);
+    }
+    .wpn-cm-targets button.wpn-cm-target-pick:hover:not(:disabled) { background: rgba(122, 92, 46, .26); }
+    .wpn-cm-targets button.wpn-cm-target-pick:disabled { opacity: .5; cursor: default; }
+    .wpn-cm-targets button.wpn-cm-target-pick.is-missing { border-style: dashed; color: #b42318; }
+    .wpn-cm-targets button.wpn-cm-target-pick i { margin: 0; }
     .wpn-cm-target {
       --disp: rgba(0, 0, 0, .3);
       display: flex; align-items: center; gap: 9px;
@@ -1415,19 +1880,77 @@
 
   /* ------------------------------- content -------------------------------- */
 
-  function slotsMarkup(entry) {
+  function slotsMarkup(entry, counts = {}) {
     const st = getState(entry.key);
     return SLOTS.map((s) => {
       const used = !!st[s.id];
+      const n = counts[s.id] ?? 0;
+      const countText = used ? "" : ` · ${n} option${n === 1 ? "" : "s"}`;
       return `
         <button type="button" class="wpn-cm-slot ${s.cls}${used ? " is-used" : ""}"
                 data-cm-action="toggle" data-slot="${s.id}"
                 aria-pressed="${used}" title="${used ? "Mark" : "Use"} ${s.label.toLowerCase()}">
           <i class="fa-solid ${s.icon}" aria-hidden="true"></i>
           <span class="wpn-cm-slot-name">${s.label}</span>
-          <span class="wpn-cm-slot-state">${used ? "Used" : "Ready"}</span>
+          <span class="wpn-cm-slot-state">${used ? "Used" : "Ready"}${countText}</span>
         </button>`;
     }).join("");
+  }
+
+  // Which tab of the Available panel is open. null = automatic: the first
+  // slot that is still free. A click pins the tab until the turn changes.
+  let availTab = null;
+
+  function availableMarkup(entry, groups, standard) {
+    const st = getState(entry.key);
+    const owned = entry.actor.isOwner === true;
+    const tab = availTab ?? SLOTS.find((s) => !st[s.id])?.id ?? "action";
+    optionCache = new Map();
+
+    const tabs = SLOTS.map((s) => {
+      const n = groups[s.id].length + standard[s.id].length;
+      const on = s.id === tab;
+      return `<button type="button" class="wpn-cm-avail-tab ${s.cls}${on ? " is-active" : ""}${st[s.id] ? " is-used" : ""}"
+                data-cm-action="availTab" data-slot="${s.id}" aria-pressed="${on}">
+        ${s.label} <span class="wpn-cm-avail-count">${n}</span>
+      </button>`;
+    }).join("");
+
+    const slotLabel = SLOTS.find((s) => s.id === tab)?.label ?? tab;
+    const usedNote = st[tab]
+      ? `<p class="wpn-cm-avail-used"><i class="fa-solid fa-circle-exclamation" aria-hidden="true"></i>
+           ${esc(slotLabel)} already used this turn.</p>`
+      : "";
+
+    const chips = standard[tab].map((name) => {
+      const key = `${tab}:std:${name}`;
+      optionCache.set(key, { key, slot: tab, kind: "standard", name });
+      return `<button type="button" class="wpn-cm-chip" data-cm-action="option" data-slot="${esc(key)}"
+                title="${esc(name)}"${owned ? "" : " disabled"}>${esc(name)}</button>`;
+    }).join("");
+
+    const rows = groups[tab].map((opt) => {
+      optionCache.set(opt.key, opt);
+      return `<button type="button" class="wpn-cm-opt" data-cm-action="option" data-slot="${esc(opt.key)}"
+                title="Use ${esc(opt.name)}"${owned && !busy ? "" : " disabled"}>
+        <img class="wpn-cm-opt-img" src="${esc(opt.img || "icons/svg/book.svg")}" alt="" />
+        <span class="wpn-cm-opt-name">${esc(opt.name)}</span>
+        <span class="wpn-cm-opt-tag">${esc(opt.tag)}</span>
+      </button>`;
+    }).join("");
+
+    const empty = !rows && !chips
+      ? `<p class="wpn-cm-avail-none">Nothing available as a ${esc(slotLabel.toLowerCase())}.</p>`
+      : "";
+
+    return `
+      <div class="wpn-cm-avail${st[tab] ? " is-spent" : ""}">
+        <div class="wpn-cm-avail-tabs">${tabs}</div>
+        ${usedNote}
+        ${chips ? `<div class="wpn-cm-chips">${chips}</div>` : ""}
+        ${rows ? `<div class="wpn-cm-opts">${rows}</div>` : ""}
+        ${empty}
+      </div>`;
   }
 
   function movementMarkup(entry) {
@@ -1507,10 +2030,27 @@
             <i class="fa-solid fa-crosshairs" aria-hidden="true"></i>
             ${targets.length > 1 ? `Targets (${targets.length})` : "Target"}
           </span>
-          ${clear}
+          <span class="wpn-cm-targets-actions">${clear}${targetPickMarkup()}</span>
         </div>
-        ${rows || `<p class="wpn-cm-targets-none">No target. Use the Target tile, or press T over a token.</p>`}
+        ${rows || `<p class="wpn-cm-targets-none">No target. Use Pick target, or press T over a token.</p>`}
       </div>`;
+  }
+
+  // The Target launcher, shown at the top of the window instead of the grid.
+  function targetPickMarkup() {
+    const macro = launcherMacro("target");
+    const blocked = !canvas?.ready;
+    const names = (CFG.macroNames.target ?? []).join(" / ");
+    const title = blocked
+      ? "Open a scene first"
+      : macro
+        ? `Click a token to target it — runs ${macro.name}`
+        : `Target macro not found: ${names}`;
+    const off = blocked || busy === "target";
+    return `<button type="button" class="wpn-cm-mini wpn-cm-target-pick${macro ? "" : " is-missing"}"
+              data-cm-launch="target" title="${esc(title)}"${off ? " disabled" : ""}>
+      <i class="fa-solid fa-crosshairs" aria-hidden="true"></i> Pick target
+    </button>`;
   }
 
   function slotsTrackerMarkup(entry) {
@@ -1707,11 +2247,15 @@
     // Nothing to do for this actor (for example Cast with no spells).
     const unavailable = launcher.unavailable?.(opts.entry ?? null) || "";
 
+    // Built-in-only tiles look like normal tiles; the dotted "fallback" look is
+    // for a missing companion macro.
+    const fallback = builtIn && !launcher.builtInOnly;
+
     const classes = [
       "wpn-cm-launch",
       opts.wide ? "is-wide" : "",
       missing && !unavailable ? "is-missing" : "",
-      builtIn ? "is-built-in" : "",
+      fallback ? "is-built-in" : "",
       gmBlocked || canvasBlocked ? "is-blocked" : "",
       unavailable ? "is-unavailable" : "",
       busy === launcher.id ? "is-busy" : ""
@@ -1721,7 +2265,7 @@
     if (gmBlocked) hint = "GM only";
     else if (canvasBlocked) hint = "Open a scene first";
     else if (unavailable) hint = launcher.unavailableHint ?? "Unavailable";
-    else if (builtIn) hint = builtIn.hint;
+    else if (fallback) hint = builtIn.hint;
     else if (missing) hint = "Macro not found";
 
     const title = unavailable
@@ -1733,7 +2277,9 @@
             ? `Missing macro: ${(CFG.macroNames[launcher.id] ?? []).join(" / ")}`
             : macro
               ? `Runs ${macro.name}`
-              : "Built in — no companion macro needed"
+              : launcher.builtInOnly
+                ? "Built in"
+                : "Built in — no companion macro needed"
         ].join(" — ");
 
     return `<button type="button" class="${classes}" data-cm-launch="${launcher.id}" title="${esc(title)}"${
@@ -1747,7 +2293,7 @@
   // GM-only launchers are dropped for players, so the grid stays even. An odd
   // last button then spans both columns instead of sitting half-width.
   function launchersMarkup(entry = null) {
-    const visible = LAUNCHERS.filter((l) => !(l.gmOnly && !game.user.isGM));
+    const visible = LAUNCHERS.filter((l) => !l.placement && !(l.gmOnly && !game.user.isGM));
     return visible
       .map((launcher, i) =>
         launcherMarkup(launcher, {
@@ -1790,6 +2336,7 @@
               <div class="wpn-cm-sub"><span>Select your token or assign a character</span></div>
             </div>
           </header>
+          ${targetsMarkup(null)}
           <p class="wpn-cm-empty">Select a token, assign a character, or start combat.</p>
           <div class="wpn-cm-grid">${launchersMarkup()}</div>
           <div class="wpn-cm-foot">
@@ -1808,6 +2355,10 @@
 
     const { actor } = entry;
     const isCurrent = activeCombat()?.combatant?.actor === actor;
+    const optionGroups = availableOptions(actor);
+    const standardGroups = standardOptions(actor);
+    const optionCounts = Object.fromEntries(SLOTS.map((s) =>
+      [s.id, optionGroups[s.id].length + standardGroups[s.id].length]));
     const owned = actor.isOwner === true;
 
     const status = lastStatus
@@ -1831,7 +2382,8 @@
 
         ${targetsMarkup(entry)}
         ${deathMarkup(entry)}
-        <div class="wpn-cm-slots">${slotsMarkup(entry)}</div>
+        <div class="wpn-cm-slots">${slotsMarkup(entry, optionCounts)}</div>
+        ${availableMarkup(entry, optionGroups, standardGroups)}
         ${movementMarkup(entry)}
         ${freeMarkup(entry)}
         ${featuresMarkup(entry)}
@@ -2166,6 +2718,13 @@
     } else if (action === "reset") {
       states()[entry.key] = freshState();
       render();
+    } else if (action === "availTab") {
+      if (FEATURE_SLOTS.includes(btn.dataset.slot)) availTab = btn.dataset.slot;
+      render();
+    } else if (action === "option") {
+      if (busy) return;
+      await useOption(entry, btn.dataset.slot);
+      render();
     } else if (action === "useFeature") {
       if (busy) return;
       busy = "feature";
@@ -2233,7 +2792,7 @@
     }
   }
 
-  async function launch(id) {
+  async function launch(id, extra = {}) {
     const launcher = LAUNCHERS.find((l) => l.id === id);
     if (!launcher) return;
 
@@ -2267,11 +2826,11 @@
       // hint is stamped last, right before the run, so its 5 s window holds.
       const entry = activeEntry();
       await selectActiveToken(entry);
-      publishActiveActor(entry);
+      publishActiveActor(entry, extra);
 
       if (macro) await runMacroDoc(macro);
-      else await builtIn.run();
-      lastStatus = macro ? `Started ${macro.name}.` : `${launcher.label}: built in.`;
+      else await builtIn.run(entry);
+      lastStatus = macro ? `Started ${macro.name}.` : launcher.builtInOnly ? "" : `${launcher.label}: built in.`;
     } catch (err) {
       console.error(`combat-master | ${name} failed:`, err);
       lastStatus = `!${name} failed: ${err?.message ?? err}`;
@@ -2386,6 +2945,7 @@
 
     const turnChanged = "turn" in changed || "round" in changed || "started" in changed;
     if (turnChanged) {
+      availTab = null;
       const combatant = combat.started ? combat.combatant : null;
       if (CFG.autoReset && combatant) {
         const key = `c:${combatant.id}`;

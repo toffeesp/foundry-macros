@@ -125,3 +125,74 @@ tools/build-installer.mjs          rebuilds GM/install-combat-macros.js
 dist/foundry-macros/               installable module folder
 dist/release/                      GitHub release assets
 .github/workflows/release.yml      release workflow
+
+Troubleshooting: "No module manifest found" (2026-12-03)
+--------------------------------------------------------
+Checked https://github.com/toffeesp/foundry-macros/releases/latest
+
+The release 1.0.0 exists, but its asset list is empty. The URL
+https://github.com/toffeesp/foundry-macros/releases/latest/download/module.json
+returns 404 because no module.json asset was attached.
+
+GitHub Actions also has no workflow runs for that tag. The tag 1.0.0 was
+created before .github/workflows/release.yml was pushed, so pushing the same
+tag again did not trigger the workflow.
+
+Immediate fix:
+1. On this machine, rebuild with the real repo name:
+
+   $env:MODULE_REPO="toffeesp/foundry-macros"
+   node tools/build-module.mjs
+
+2. On GitHub, open Releases -> 1.0.0 -> Edit.
+3. Attach these two files:
+
+   dist\release\module.json
+   dist\release\foundry-macros.zip
+
+4. Save the release.
+5. Retry the Foundry manifest URL.
+
+Alternative fix through Actions:
+1. Increase "version" in module-src/module.json, for example to 1.0.1.
+2. Commit and push that change.
+3. Create and push a new tag 1.0.1.
+4. The Release workflow runs and attaches the assets.
+
+After either fix:
+https://github.com/toffeesp/foundry-macros/releases/latest/download/module.json
+
+Current local build is already set to toffeesp/foundry-macros. The two files
+in dist/release are ready to upload to the 1.0.0 release.
+
+Second error: "does not provide a download URL that can be installed"
+-----------------------------------------------------------------------
+Checked the release again after the upload. The zip asset is correct:
+
+  foundry-macros.zip
+  116038 bytes
+  sha256 d40fb81d3b52a28580677b58afa2ec564d8ec52e9637ddfebc4bf777599b85fa
+
+The uploaded module.json is wrong:
+
+  468 bytes
+  sha256 ebae84442335423ce0f615eb157f62cdd826294a91c6253feaa5244ee4783100
+
+That hash matches module-src\module.json. That source file has no "manifest"
+or "download" fields, so Foundry reports that the module has no install URL.
+
+The correct release manifest is:
+
+  C:\Users\hathk\Documents\Default Project\foundry-macros\dist\release\module.json
+  723 bytes
+  sha256 aa6f54ed93c27a647f2a3c9e192cfbca62ca86b76e3e953e6e8cda29c83caa4e
+
+Fix:
+1. Edit release 1.0.0 on GitHub.
+2. Delete the uploaded module.json asset.
+3. Upload dist\release\module.json (723 bytes).
+4. Keep foundry-macros.zip. Its hash already matches the local build.
+5. Save the release and restart Foundry.
+6. Try the manifest URL again.
+
+Do not upload module-src\module.json as a release asset. It is a template.

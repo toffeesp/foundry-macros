@@ -832,7 +832,10 @@ async function buildAttackRoll(weapon) {
   }
 }
 
-async function rollAttack(actor, weapon) {
+// opts.slot: the action-economy slot this attack spends when it is not the
+// weapon's own ("reaction" for an opportunity attack). Stamped on the card as
+// flags.world.cmSlot for Combat master.
+async function rollAttack(actor, weapon, opts = {}) {
   const { token: targetToken, ac, hasAC, uuid: targetUuid } = targetInfo();
   if (CFG.requireTarget && !targetToken) {
     return ui.notifications.warn("Target a token before attacking.");
@@ -898,7 +901,8 @@ async function rollAttack(actor, weapon) {
         targetUuid,
         crit,
         hit
-      }
+      },
+      ...(opts.slot ? { world: { cmSlot: String(opts.slot) } } : {})
     }, animated)
   }));
 }
@@ -1283,7 +1287,7 @@ async function handleWeaponRow(btn) {
   btn.dataset.busy = "1";
   try {
     if (CFG.closeOnAttack) closeDialogFor(btn);
-    await rollAttack(actor, weapon);
+    await rollAttack(actor, weapon, { slot: btn.dataset.cmSlot || "" });
   } finally {
     delete btn.dataset.busy;
   }
@@ -1345,19 +1349,38 @@ installDsnSkipFallback();
 // selects its token, so a macro launched from that window attacks with the same
 // creature the window names. Without the hint this behaves exactly like the
 // standalone macro.
-function combatMasterActor() {
+function combatMasterHint() {
   const hint = game.__combatMasterActor;
-  if (!hint || !(Date.now() - (hint.at ?? 0) < 5000)) return null;
+  return hint && Date.now() - (hint.at ?? 0) < 5000 ? hint : null;
+}
+
+function combatMasterActor(hint) {
+  if (!hint) return null;
   const doc = uuidSync(hint.tokenUuid)?.actor ?? uuidSync(hint.actorUuid);
   return doc?.documentName === "Actor" ? doc : null;
 }
 
-const actor = combatMasterActor()
+const cmHint = combatMasterHint();
+const actor = combatMasterActor(cmHint)
   ?? canvas?.tokens?.controlled?.[0]?.actor
   ?? game.user.character
   ?? null;
 if (!actor) {
   return ui.notifications.warn("Select a token (or assign yourself a character) first.");
+}
+
+// Combat master's Available panel can ask for one weapon ({ itemId }) and the
+// slot the attack spends ({ slot }). Both are one-shot: cleared here so a
+// hotbar run inside the same 5 seconds does not repeat them.
+const presetSlot = cmHint?.slot ? String(cmHint.slot) : "";
+const presetWeapon = cmHint?.itemId ? actor.items.get(cmHint.itemId) ?? null : null;
+if (cmHint) {
+  delete cmHint.itemId;
+  delete cmHint.slot;
+}
+if (presetWeapon?.type === "weapon") {
+  await rollAttack(actor, presetWeapon, { slot: presetSlot });
+  return;
 }
 
 const weapons = actor.items
@@ -1400,7 +1423,8 @@ const rows = weapons.map((w) => {
     : "";
   return `
     <button type="button" class="wpn-row${stowed ? " wpn-stowed" : ""}${verdict ? ` wpn-range-${verdict.state}` : ""}"
-            data-actor-ref="${esc(attackerRef)}" data-weapon-id="${esc(w.id)}">
+            data-actor-ref="${esc(attackerRef)}" data-weapon-id="${esc(w.id)}"
+            data-cm-slot="${esc(presetSlot)}">
       <img class="wpn-icon" src="${esc(weaponIcon(w))}" alt="" />
       <span class="wpn-row-main">
         <span class="wpn-row-name" title="${esc(w.name)}">${esc(w.name)}</span>

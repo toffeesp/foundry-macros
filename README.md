@@ -288,6 +288,31 @@ classic Dialog on v11. On v12+ close it with the header ✕.
   straight line from a per-client position cache.
 - The movement budget uses the creature's fastest speed. A **Dash** toggle
   doubles it. The ± buttons step by one grid square in the scene's units.
+- **Available options**: each Action / Bonus / Reaction box shows how many
+  options are left ("Ready · 7 options"). The **Available** panel below has one
+  tab per slot. It opens on the first slot that is still free, and a click pins
+  the tab until the turn changes. Each tab lists only what can be used right now:
+  - equipped weapons and gear;
+  - cantrips, plus prepared spells with a slot of their level or higher left
+    (at-will and innate spells always; unprepared and ritual-only spells never);
+  - features with uses left (or no use limit);
+  - consumables in stock.
+  It also lists standard actions as chips: Dash, Disengage, Dodge, Help, Hide,
+  Ready, Search, Use an Object (`CFG.standardActions`). **Cunning Action** adds
+  bonus Dash / Disengage / Hide, and an equipped melee weapon adds the
+  **Opportunity Attack** reaction. Items are grouped by the activation type of
+  each activity, so one item can appear in two tabs.
+  - Click an item to use it through the system, the same as from the sheet.
+    In combat its slot is marked automatically.
+  - Click a weapon to attack with it straight away through the weapon macro
+    (no picker).
+  - **Opportunity Attack** opens the weapon picker; that attack marks the
+    Reaction, not the Action.
+  - A standard action chip marks its slot (Dash also doubles movement). With
+    `CFG.announceStandard` on (default), it posts "Brakka takes the Dodge
+    action." to chat.
+  - If the slot is already used, the tab says so and dims the list, but
+    everything stays clickable for GM rulings.
 - **Automatic slots** (`CFG.autoMarkSlots`, default on): during a started
   encounter the Action / Bonus / Reaction slot is marked as soon as something
   is used. It works from the sheet, the Cast tile, the Features panel, and the
@@ -339,6 +364,17 @@ classic Dialog on v11. On v12+ close it with the header ✕.
   through a 5-second hint. The status line says "Started X." because Foundry does
   not wait for a script macro to finish. Macros you cannot run are skipped, and
   the built-in Save is used instead.
+- **Skill** and **Ability** tiles are built in (no companion macro). Each opens a
+  picker for the actor the window shows, with its modifiers ("Athletics (Str)
+  +5", "Strength +3"), and remembers the last choice. Then it runs the system's
+  own check, so the advantage / bonus dialog and module hooks apply. They use
+  `rollSkill({ skill })` / `rollAbilityCheck({ ability })` on dnd5e 4.1+, and
+  `rollSkill(key)` / `rollAbilityTest(key)` on older versions. Owners and the
+  GM only.
+- The target picker is the **Pick target** button in the Target panel header,
+  near the top of the window. It also shows when no actor is selected. If the
+  target macro is missing, the button is red and dashed, and clicking it opens
+  the macro check.
 - There is no Opportunity tile. The GM switches the watcher on and off by running
   `opportunity-attacks` from the macro directory or the hotbar. Its names stay
   reserved (`CFG.reservedMacroNames`), so the Attack tile never runs it by mistake.
