@@ -94,6 +94,15 @@ export const MACROS = [
     installer: false
   },
   {
+    key: "encounter-builder",
+    name: "NPC Encounter Builder",
+    aliases: ["create-encounter-macro", "Create Encounter"],
+    file: "GM/create-encounter-macro.js",
+    img: "icons/svg/mystery-man-black.svg",
+    players: false,
+    installer: false
+  },
+  {
     key: "condition",
     name: "Apply Condition to Next Token",
     aliases: ["apply-condition-next-token", "Apply Condition"],

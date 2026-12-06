@@ -10,6 +10,9 @@
 | `cast-spell.js` | Spell picker that casts through the system |
 | `roll-saving-throw.js` | Saving throw for every selected token |
 | `install-combat-macros.js` | GM: create every macro Combat master links to (generated) |
+| `create-encounter-macro.js` | GM: place NPCs (world actors or compendium) on the map and build an encounter |
+| `add-selection-to-combat.js` | GM: add every selected token to the encounter |
+| `apply-condition-next-token.js` | GM: pick a condition, then click a token to apply it |
 
 All are script macros: **Macros** tab → *Create Macro* → Type **Script** → paste
 the file → save (optionally drag onto the hotbar).
@@ -19,8 +22,8 @@ the file → save (optionally drag onto the hotbar).
 ## Foundry module (dist/foundry-macros)
 
 A Foundry VTT add-on module installs every bundled script macro in one step:
-the Combat master set, End Turn, End Combat, the selection and condition
-helpers, and the Drowned Seal puzzle macros.
+the Combat master set, End Turn, End Combat, the NPC Encounter Builder, the
+selection and condition helpers, and the Drowned Seal puzzle macros.
 
 1. Run `node tools/build-module.mjs` to rebuild `dist/foundry-macros`.
 2. Copy that folder into Foundry's `Data/modules` directory.
@@ -274,6 +277,76 @@ GM only. Foundry v11–v14.
 - `Combat#endCombat()` is not used, because it asks again and always deletes the
   encounter.
 - Works without Combat master loaded; its state is reset only if present.
+
+---
+
+## NPC Encounter Builder (GM/create-encounter-macro.js)
+
+GM only. Written for Foundry v10–v13 and dnd5e; not yet tested on v14. Uses the
+classic Dialog, which v13 still supports but may log a deprecation warning for.
+
+Run the macro to open the **NPC Encounter Builder**. It has three buttons.
+
+### Place on Map
+1. The dialog lists every world actor without a player owner. Use the filter box
+   to search by name.
+2. Set a quantity next to each NPC you want.
+3. Click **Place on Map**, then click the canvas. Right-click cancels.
+
+- Tokens are dropped in a square block, snapped to the grid, starting at the
+  clicked square. Spacing follows each token's size, so mixing sizes in one
+  drop can make tokens overlap.
+- Several copies of an unlinked actor are numbered ("Goblin 1", "Goblin 2").
+  Linked actors keep their name.
+- **Place tokens hidden** creates the tokens hidden from players.
+- **Add placed NPCs to encounter** (on by default) adds the new tokens to an
+  encounter straight away, as described under *Encounter from Selected*.
+
+### Add from Compendium
+Opens a second dialog that lists the NPCs in an Actor compendium.
+
+1. Pick the compendium. `dnd5e.monsters24` (2024 SRD) opens first, then
+   `dnd5e.monsters` (2014 SRD), then the first Actor compendium found. Any Actor
+   compendium in the world can be chosen.
+2. Filter by name. Each row shows the monster's CR (1/8, 1/4, 1/2 for fractions).
+3. Set quantities, then click **Place on Map** and click the canvas.
+
+- Only entries of type `npc` are listed (entries without a type are kept).
+- A token needs a world actor, so each chosen monster is imported into a
+  **Compendium NPCs** actor folder. The folder is created when needed.
+- A monster already imported from that compendium entry is reused, not imported
+  again. The match uses `_stats.compendiumSource` (v12+) or the `core.sourceId`
+  flag (v10–v11).
+- **Place tokens hidden** and **Add placed NPCs to encounter** work as above.
+
+### Encounter from Selected
+Adds the tokens selected on the canvas to an encounter.
+
+- Tokens whose actor has a player owner are skipped (`NPCS_ONLY`).
+- A new encounter is created on the current scene and made active, unless
+  `START_NEW_ENCOUNTER` is `false`. Then the scene's active encounter is used.
+- Tokens already in the encounter are skipped.
+- Hidden tokens become hidden combatants.
+- Initiative is rolled for the added combatants, and the combat tracker opens.
+
+### Configuration
+Edit the constants in the macro:
+
+| Constant | Default | Meaning |
+| --- | --- | --- |
+| `NPCS_ONLY` | `true` | skip actors and tokens with a player owner |
+| `START_NEW_ENCOUNTER` | `true` | `false` = add to the scene's active encounter if there is one |
+| `ROLL_NPC_INITIATIVE` | `true` | roll initiative for added combatants |
+| `START_COMBAT` | `false` | start round 1 straight away |
+| `DEFAULT_PACKS` | `["dnd5e.monsters24", "dnd5e.monsters"]` | compendium opened first (first one found) |
+| `IMPORT_FOLDER` | `"Compendium NPCs"` | actor folder for imported compendium NPCs |
+
+### Notes
+- The Foundry module installs it as **NPC Encounter Builder** (GM only). It is
+  not linked from Combat master, so `install-combat-macros.js` does not include
+  it.
+- `NPCS_ONLY` also controls the actor list: with `true`, any world actor without
+  a player owner is listed, not only `npc` actors.
 
 ---
 

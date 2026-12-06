@@ -44,7 +44,7 @@ by default, because it overwrites your edits.
   (*Game Settings → Configure Permissions*). The dialog warns when it is
   missing.
 - `opportunity-attacks`, `end-combat`, the condition macro, the selection macro,
-  and the Drowned Seal scene macros stay GM only.
+  the NPC Encounter Builder, and the Drowned Seal scene macros stay GM only.
 
 ## Re-running the installer
 
