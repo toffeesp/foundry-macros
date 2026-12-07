@@ -4,12 +4,13 @@
 // - "Add from Compendium": pick NPCs from a compendium (e.g. D&D 5e SRD Monsters),
 //   import them into the world, then click the map to drop them.
 // - "Encounter from Selected": add the currently selected tokens to an encounter.
+// Each dialog has an Encounter dropdown: a new encounter or any encounter on this scene.
 // GM only. Works with Foundry v10 - v13.
 
 // ---- Options ----
 const NPCS_ONLY = true;            // Skip tokens/actors that have a player owner
-const START_NEW_ENCOUNTER = true;  // false = add to the active encounter if one exists
-const ROLL_NPC_INITIATIVE = true;  // Roll initiative for added NPCs
+const START_NEW_ENCOUNTER = true;  // Dropdown default: true = "New encounter", false = active encounter
+const ROLL_NPC_INITIATIVE = false; // Default for the "Roll initiative" checkbox
 const START_COMBAT = false;        // Begin round 1 immediately
 // -----------------
 
@@ -21,7 +22,48 @@ if (!canvas.scene) {
 }
 
 // ---------- Encounter ----------
-async function createEncounter(tokenDocs) {
+// Encounters on this scene, plus unlinked encounters (v12+), in tracker order.
+const sceneCombats = () =>
+  game.combats.filter(c => c.scene?.id === canvas.scene.id || c.scene === null);
+
+function encounterLabel(combat, i) {
+  const names = combat.combatants.map(c => c.name);
+  const who = names.length
+    ? names.slice(0, 3).join(", ") + (names.length > 3 ? ` +${names.length - 3}` : "")
+    : "empty";
+  const state = combat.started ? `round ${combat.round}` : "not started";
+  return `Encounter ${i + 1}: ${who} (${state}${combat.active ? ", active" : ""})`;
+}
+
+// Encounter dropdown + initiative checkbox, shared by both dialogs.
+function encounterFields() {
+  const combats = sceneCombats();
+  const active = combats.find(c => c.active);
+  const selectedId = START_NEW_ENCOUNTER || !active ? "new" : active.id;
+  const options = [
+    `<option value="new" ${selectedId === "new" ? "selected" : ""}>New encounter</option>`,
+    ...combats.map((c, i) =>
+      `<option value="${c.id}" ${selectedId === c.id ? "selected" : ""}>${encounterLabel(c, i)}</option>`)
+  ].join("");
+  return `
+    <div class="form-group">
+      <label>Encounter</label>
+      <select name="combat">${options}</select>
+    </div>
+    <div class="form-group">
+      <label>Roll initiative</label>
+      <input type="checkbox" name="rollInitiative" ${ROLL_NPC_INITIATIVE ? "checked" : ""}>
+    </div>`;
+}
+
+function readEncounterFields(root) {
+  return {
+    combatId: root.querySelector('select[name="combat"]').value,
+    roll: root.querySelector('input[name="rollInitiative"]').checked
+  };
+}
+
+async function createEncounter(tokenDocs, { combatId = "new", roll = ROLL_NPC_INITIATIVE } = {}) {
   if (NPCS_ONLY) tokenDocs = tokenDocs.filter(t => t.actor && !t.actor.hasPlayerOwner);
   if (!tokenDocs.length) {
     return ui.notifications.warn(
@@ -29,9 +71,10 @@ async function createEncounter(tokenDocs) {
     );
   }
 
-  let combat = START_NEW_ENCOUNTER
-    ? null
-    : game.combats.find(c => c.active && c.scene?.id === canvas.scene.id);
+  let combat = combatId === "new" ? null : game.combats.get(combatId);
+  if (combatId !== "new" && !combat) {
+    ui.notifications.warn("That encounter no longer exists. Creating a new one.");
+  }
 
   if (!combat) {
     combat = await Combat.create({ scene: canvas.scene.id, active: true });
@@ -55,7 +98,7 @@ async function createEncounter(tokenDocs) {
     }))
   );
 
-  if (ROLL_NPC_INITIATIVE) await combat.rollInitiative(combatants.map(c => c.id));
+  if (roll) await combat.rollInitiative(combatants.map(c => c.id));
   if (START_COMBAT && !combat.started) await combat.startCombat();
 
   ui.combat?.render(true);
@@ -178,6 +221,7 @@ async function openCompendiumDialog() {
         <label>Add placed NPCs to encounter</label>
         <input type="checkbox" name="addToCombat" checked>
       </div>
+      ${encounterFields()}
     </form>`;
 
   const loadPack = async root => {
@@ -225,6 +269,7 @@ async function openCompendiumDialog() {
 
           const hidden = root.querySelector('input[name="hidden"]').checked;
           const addToCombat = root.querySelector('input[name="addToCombat"]').checked;
+          const encounter = readEncounterFields(root);
 
           const selections = [];
           for (const { entry, qty } of picked) {
@@ -232,7 +277,7 @@ async function openCompendiumDialog() {
           }
 
           const created = await placeNpcs(selections, hidden);
-          if (addToCombat && created.length) await createEncounter(created);
+          if (addToCombat && created.length) await createEncounter(created, encounter);
         }
       },
       cancel: { icon: '<i class="fas fa-times"></i>', label: "Cancel" }
@@ -279,6 +324,7 @@ const content = `
       <label>Add placed NPCs to encounter</label>
       <input type="checkbox" name="addToCombat" checked>
     </div>
+    ${encounterFields()}
   </form>`;
 
 const rootOf = html => (html instanceof HTMLElement ? html : html[0]);
@@ -303,8 +349,9 @@ new Dialog({
 
         const hidden = root.querySelector('input[name="hidden"]').checked;
         const addToCombat = root.querySelector('input[name="addToCombat"]').checked;
+        const encounter = readEncounterFields(root);
         const created = await placeNpcs(selections, hidden);
-        if (addToCombat && created.length) await createEncounter(created);
+        if (addToCombat && created.length) await createEncounter(created, encounter);
       }
     },
     compendium: {
@@ -315,7 +362,10 @@ new Dialog({
     encounter: {
       icon: '<i class="fas fa-swords"></i>',
       label: "Encounter from Selected",
-      callback: () => createEncounter(canvas.tokens.controlled.map(t => t.document))
+      callback: html => createEncounter(
+        canvas.tokens.controlled.map(t => t.document),
+        readEncounterFields(rootOf(html))
+      )
     }
   },
   default: "place",

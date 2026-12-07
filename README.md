@@ -11,6 +11,7 @@
 | `roll-saving-throw.js` | Saving throw for every selected token |
 | `install-combat-macros.js` | GM: create every macro Combat master links to (generated) |
 | `create-encounter-macro.js` | GM: place NPCs (world actors or compendium) on the map and build an encounter |
+| `scene-setup.js` | GM: set scene visibility and lighting, place PCs, move players to the scene |
 | `add-selection-to-combat.js` | GM: add every selected token to the encounter |
 | `apply-condition-next-token.js` | GM: pick a condition, then click a token to apply it |
 
@@ -22,8 +23,8 @@ the file → save (optionally drag onto the hotbar).
 ## Foundry module (dist/foundry-macros)
 
 A Foundry VTT add-on module installs every bundled script macro in one step:
-the Combat master set, End Turn, End Combat, the NPC Encounter Builder, the
-selection and condition helpers, and the Drowned Seal puzzle macros.
+the Combat master set, End Turn, End Combat, the NPC Encounter Builder, Scene
+Setup, the selection and condition helpers, and the Drowned Seal puzzle macros.
 
 1. Run `node tools/build-module.mjs` to rebuild `dist/foundry-macros`.
 2. Copy that folder into Foundry's `Data/modules` directory.
@@ -299,8 +300,21 @@ Run the macro to open the **NPC Encounter Builder**. It has three buttons.
 - Several copies of an unlinked actor are numbered ("Goblin 1", "Goblin 2").
   Linked actors keep their name.
 - **Place tokens hidden** creates the tokens hidden from players.
-- **Add placed NPCs to encounter** (on by default) adds the new tokens to an
-  encounter straight away, as described under *Encounter from Selected*.
+- **Add placed NPCs to encounter** (on by default) adds the new tokens to the
+  encounter chosen in the **Encounter** dropdown (see below).
+
+### Choosing the encounter
+Both dialogs have an **Encounter** dropdown and a **Roll initiative** checkbox.
+
+- The dropdown lists **New encounter**, then every encounter on this scene
+  (plus unlinked encounters on v12+). Each entry shows its first three
+  combatants, its round or "not started", and whether it is active, for example
+  `Encounter 2: Goblin 1, Goblin 2, Wolf +1 (round 3, active)`.
+- The chosen encounter is made active, so the tracker shows it.
+- If the chosen encounter was deleted while the dialog was open, a new one is
+  created instead.
+- **Roll initiative** is off by default. Leave it off to roll from the combat
+  tracker yourself.
 
 ### Add from Compendium
 Opens a second dialog that lists the NPCs in an Actor compendium.
@@ -323,11 +337,11 @@ Opens a second dialog that lists the NPCs in an Actor compendium.
 Adds the tokens selected on the canvas to an encounter.
 
 - Tokens whose actor has a player owner are skipped (`NPCS_ONLY`).
-- A new encounter is created on the current scene and made active, unless
-  `START_NEW_ENCOUNTER` is `false`. Then the scene's active encounter is used.
-- Tokens already in the encounter are skipped.
+- The tokens go into the encounter chosen in the **Encounter** dropdown.
+- Tokens already in that encounter are skipped.
 - Hidden tokens become hidden combatants.
-- Initiative is rolled for the added combatants, and the combat tracker opens.
+- Initiative is rolled only when **Roll initiative** is checked. The combat
+  tracker opens.
 
 ### Configuration
 Edit the constants in the macro:
@@ -335,8 +349,8 @@ Edit the constants in the macro:
 | Constant | Default | Meaning |
 | --- | --- | --- |
 | `NPCS_ONLY` | `true` | skip actors and tokens with a player owner |
-| `START_NEW_ENCOUNTER` | `true` | `false` = add to the scene's active encounter if there is one |
-| `ROLL_NPC_INITIATIVE` | `true` | roll initiative for added combatants |
+| `START_NEW_ENCOUNTER` | `true` | dropdown default: `true` = **New encounter**, `false` = the scene's active encounter |
+| `ROLL_NPC_INITIATIVE` | `false` | default for the **Roll initiative** checkbox |
 | `START_COMBAT` | `false` | start round 1 straight away |
 | `DEFAULT_PACKS` | `["dnd5e.monsters24", "dnd5e.monsters"]` | compendium opened first (first one found) |
 | `IMPORT_FOLDER` | `"Compendium NPCs"` | actor folder for imported compendium NPCs |
@@ -347,6 +361,52 @@ Edit the constants in the macro:
   it.
 - `NPCS_ONLY` also controls the actor list: with `true`, any world actor without
   a player owner is listed, not only `npc` actors.
+
+---
+
+## Scene Setup (GM/scene-setup.js)
+
+GM only. Written for Foundry v10–v13 and dnd5e; not yet tested on v14. Uses the
+classic Dialog.
+
+View the scene you want to prepare (it does not need to be active), then run
+the macro. It always works on the scene you are viewing.
+
+### Settings
+The dialog opens with the scene's current values.
+
+| Field | Scene setting |
+| --- | --- |
+| Navigation name | `navName`; empty uses the scene name |
+| Show in navigation bar | `navigation` |
+| Player permission | default ownership: None, Limited or Observer |
+| Token vision | `tokenVision` |
+| Fog exploration | `fog.exploration` (v12+), `fogExploration` (v10–v11) |
+| Reset fog of war | clears explored fog for everyone when the settings are saved |
+| Global illumination | `environment.globalLight.enabled` (v12+), `globalLight` (v10–v11) |
+| Darkness | `environment.darknessLevel` (v12+), `darkness` (v10–v11), 0–1 |
+
+### Player characters
+The dialog lists every actor of type `character` that a player owns, with the
+owning players' names.
+
+- PCs without a token on the scene are checked; PCs already on the map are
+  unchecked and marked **on map**.
+- Checked PCs are placed with a click on the canvas, in a snapped block like
+  the encounter builder. Right-click cancels. Tokens are placed visible.
+
+### Buttons
+- **Apply Settings**: save the settings only.
+- **Apply & Place PCs**: save the settings, then place the checked PCs.
+- **Apply & Move Players**: save the settings, place the checked PCs (if any),
+  then activate the scene after a confirm. Activating moves every connected
+  player's view to the scene. Cancelling the PC placement also stops the move.
+
+### Configuration
+| Constant | Default | Meaning |
+| --- | --- | --- |
+| `PC_TYPES` | `["character"]` | actor types listed as PCs |
+| `CONFIRM_MOVE` | `true` | ask before activating the scene |
 
 ---
 

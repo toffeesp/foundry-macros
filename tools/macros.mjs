@@ -103,6 +103,15 @@ export const MACROS = [
     installer: false
   },
   {
+    key: "scene-setup",
+    name: "Scene Setup",
+    aliases: ["scene-setup", "Scene Settings"],
+    file: "GM/scene-setup.js",
+    img: "icons/svg/village.svg",
+    players: false,
+    installer: false
+  },
+  {
     key: "condition",
     name: "Apply Condition to Next Token",
     aliases: ["apply-condition-next-token", "Apply Condition"],
