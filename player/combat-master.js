@@ -7,12 +7,13 @@
        interaction / movement, with automatic movement measurement and an
        automatic reset when a combatant's turn begins.
      • Available panel: each Action / Bonus / Reaction box shows how many
-       options are left, and the tabs below list them: prepared spells with a
-       slot left, features with uses left, plus standard actions (Dash, Dodge,
-       ... ; Cunning Action adds bonus Dash / Disengage / Hide; a melee weapon
-       adds Opportunity Attack). The Use tab lists usable non-weapon items
-       (consumables in stock, equipped gear, tools) with their cost. Weapons
-       are not listed: use the Attack tile. Click an option to use it.
+       options are left, and the tabs below list them: features with uses
+       left, plus standard actions (Dash, Dodge, ... ; Cunning Action adds
+       bonus Dash / Disengage / Hide; a melee weapon adds Opportunity Attack).
+       Weapons, spells and items are not listed: use the Attack and Cast
+       tiles (under Movement) and Use an Object. Click an option to use it.
+     • Header: portrait, hit points (value / max, temp HP, bar, ±1 buttons;
+       GM and owners only) and a button that opens the character sheet.
      • Target panel: this user's current targets, with distance from the
        window's token, disposition, a health bar without numbers, and AC for
        the GM and owners. Click a
@@ -176,12 +177,14 @@
   ];
 
   const LAUNCHERS = [
-    { id: "attack", label: "Attack", icon: "fa-dice-d20", hint: "Weapon attack, then damage" },
+    // placement "move": drawn in the row under the Movement panel.
+    { id: "attack", label: "Attack", icon: "fa-dice-d20", hint: "Weapon attack, then damage", placement: "move" },
     {
       id: "cast",
       label: "Cast",
       icon: "fa-wand-magic-sparkles",
       hint: "Pick a spell and cast it",
+      placement: "move",
       // Same test cast-spell.js uses before it opens.
       unavailableHint: "No spells",
       unavailable: (entry) =>
@@ -467,6 +470,36 @@
     if (pct <= 25) return { pct, cls: "is-low", text: "Badly hurt" };
     if (pct <= 50) return { pct, cls: "is-mid", text: "Bloodied" };
     return { pct, cls: "is-high", text: "Healthy" };
+  }
+
+  // Exact hit points for the window's own creature. Only the GM and owners
+  // see them; temp HP is shown separately and is spent first on damage.
+  function actorHp(actor) {
+    const hp = actor?.system?.attributes?.hp;
+    const value = Number(hp?.value);
+    const max = Number(hp?.effectiveMax ?? hp?.max);
+    if (!Number.isFinite(value) || !Number.isFinite(max) || max <= 0) return null;
+    const temp = Math.max(0, Number(hp?.temp) || 0);
+    const ratio = Math.max(0, Math.min(1, value / max));
+    const cls = value <= 0 ? "is-down" : ratio <= .25 ? "is-low" : ratio <= .5 ? "is-mid" : "is-high";
+    return { value, max, temp, pct: Math.round(ratio * 100), cls };
+  }
+
+  async function changeHp(actor, delta) {
+    if (!actor?.isOwner) return ui.notifications.warn("You do not own this creature.");
+    const hp = actorHp(actor);
+    if (!hp || !delta) return;
+
+    if (delta < 0) {
+      const fromTemp = Math.min(hp.temp, -delta);
+      const fromValue = -delta - fromTemp;
+      await actor.update({
+        "system.attributes.hp.temp": hp.temp - fromTemp,
+        "system.attributes.hp.value": Math.max(0, hp.value - fromValue)
+      });
+    } else {
+      await actor.update({ "system.attributes.hp.value": Math.min(hp.max, hp.value + delta) });
+    }
   }
 
   async function untarget(tokens) {
@@ -1074,16 +1107,11 @@
   // What the actor can do with each slot right now: its items (by the
   // activation type of each activity on 4.x+, of the item on 2.x / 3.x) plus
   // the standard actions everyone has. Only usable things are listed:
-  // prepared spells with a slot left (cantrips, at-will and innate spells
-  // always), features with uses left. Non-weapon items (consumables in stock,
-  // equipped gear, tools) go to the separate Use tab. Weapons are left out:
-  // the Attack tile covers them.
+  // features with uses left. Weapons, spells and items are left out: the
+  // Attack and Cast tiles and the "Use an Object" action cover them.
 
-  const OPTION_ITEM_TYPES = ["spell", "feat"];
-  const USE_ITEM_TYPES = ["consumable", "equipment", "tool", "loot"];
-  const KIND_ORDER = { spell: 1, feat: 2, consumable: 3, equipment: 4, tool: 5, loot: 6, standard: 7 };
-  const USE_TAB = { id: "use", label: "Use", icon: "fa-hand", cls: "wpn-cm-use" };
-  const AVAIL_TABS = [...SLOTS, USE_TAB];
+  const OPTION_ITEM_TYPES = ["feat"];
+  const KIND_ORDER = { feat: 2, standard: 7 };
 
   // dnd5e 4.x warns unless Item5e#use gets { legacy: false }; 5.x dropped the
   // legacy path, 2.x / 3.x take (config, options).
@@ -1226,32 +1254,10 @@
   let optionCache = new Map();
 
   function availableOptions(actor) {
-    const groups = { action: [], bonus: [], reaction: [], use: [] };
+    const groups = { action: [], bonus: [], reaction: [] };
     if (!actor?.items) return groups;
 
     for (const item of actor.items) {
-      if (USE_ITEM_TYPES.includes(item.type)) {
-        const activations = itemActivations(item);
-        if (!activations.length || !itemAvailable(actor, item)) continue;
-        // One row per item: several activities leave the choice to the
-        // system's usage dialog.
-        const only = activations.length === 1 ? activations[0] : null;
-        const costs = activations
-          .map((a) => ACTIVATION_LABEL[a.type] ?? a.type)
-          .filter(Boolean);
-        groups.use.push({
-          key: `use:${item.id}:${only?.activityId ?? ""}`,
-          slot: FEATURE_SLOTS.includes(only?.type) ? only.type : null,
-          kind: item.type,
-          itemId: item.id,
-          activityId: only?.activityId ?? null,
-          name: item.name,
-          img: item.img,
-          tag: [optionTag(item), ...new Set(costs)].join(" · "),
-          level: 0
-        });
-        continue;
-      }
       if (!OPTION_ITEM_TYPES.includes(item.type)) continue;
       const activations = itemActivations(item).filter((a) => FEATURE_SLOTS.includes(a.type));
       if (!activations.length || !itemAvailable(actor, item)) continue;
@@ -1270,7 +1276,7 @@
       }
     }
 
-    for (const slot of [...FEATURE_SLOTS, USE_TAB.id]) {
+    for (const slot of FEATURE_SLOTS) {
       groups[slot].sort((a, b) =>
         (KIND_ORDER[a.kind] ?? 9) - (KIND_ORDER[b.kind] ?? 9)
         || a.level - b.level
@@ -1369,7 +1375,6 @@
       --cm-bonus: #94660d;
       --cm-reaction: #2c5f9e;
       --cm-move: #7a5c2e;
-      --cm-use: #6b4c9a;
       display: flex; flex-direction: column; gap: 12px;
       padding: 2px 2px 4px;
       line-height: 1.35;
@@ -1385,6 +1390,21 @@
       background: rgba(0, 0, 0, .05);
     }
     .wpn-cm-head-text { flex: 1 1 auto; min-width: 0; }
+    .wpn-cm-hp {
+      display: flex; flex-direction: column; align-items: stretch; gap: 3px;
+      flex: 0 0 auto; min-width: 76px; padding: 3px 6px;
+      border: 1px solid rgba(0, 0, 0, .16); border-radius: 6px; background: rgba(0, 0, 0, .04);
+      line-height: 1.1; text-align: center;
+    }
+    .wpn-cm-hp-row { display: flex; align-items: center; justify-content: center; gap: 4px; }
+    .wpn-cm-hp-val { font-weight: 700; font-size: 1em; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .wpn-cm-hp-val small { font-weight: 400; font-size: .8em; opacity: .7; }
+    .wpn-cm-hp-temp { font-size: .72em; color: #2c5f9e; font-weight: 700; white-space: nowrap; }
+    .wpn-cm-hp .wpn-cm-hpbar { min-width: 0; margin-top: 0; height: 5px; }
+    .wpn-cm-hp button {
+      flex: 0 0 auto; width: 18px; height: 18px; min-height: 0; padding: 0; margin: 0;
+      font-size: 12px; line-height: 1; cursor: pointer;
+    }
     .wpn-cm-sheet {
       flex: 0 0 auto; align-self: flex-start;
       width: auto; height: auto; min-height: 0; margin: 0; padding: 3px 8px;
@@ -1424,14 +1444,13 @@
     .wpn-cm-action { --slot: var(--cm-action); }
     .wpn-cm-bonus { --slot: var(--cm-bonus); }
     .wpn-cm-reaction { --slot: var(--cm-reaction); }
-    .wpn-cm-use { --slot: var(--cm-use); }
 
     .wpn-cm-avail {
       display: flex; flex-direction: column; gap: 8px;
       padding: 10px 12px; background: rgba(0, 0, 0, .03);
       border: 1px solid rgba(0, 0, 0, .14); border-radius: 5px;
     }
-    .wpn-cm-avail-tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+    .wpn-cm-avail-tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
     .wpn-cm-avail-tab {
       display: flex; align-items: center; justify-content: center; gap: 6px;
       height: auto; min-height: 28px; padding: 4px 8px; margin: 0;
@@ -1944,8 +1963,8 @@
     const tab = availTab ?? SLOTS.find((s) => !st[s.id])?.id ?? "action";
     optionCache = new Map();
 
-    const tabs = AVAIL_TABS.map((s) => {
-      const n = groups[s.id].length + (standard[s.id]?.length ?? 0);
+    const tabs = SLOTS.map((s) => {
+      const n = groups[s.id].length + standard[s.id].length;
       const on = s.id === tab;
       return `<button type="button" class="wpn-cm-avail-tab ${s.cls}${on ? " is-active" : ""}${st[s.id] ? " is-used" : ""}"
                 data-cm-action="availTab" data-slot="${s.id}" aria-pressed="${on}">
@@ -1953,13 +1972,13 @@
       </button>`;
     }).join("");
 
-    const slotLabel = AVAIL_TABS.find((s) => s.id === tab)?.label ?? tab;
+    const slotLabel = SLOTS.find((s) => s.id === tab)?.label ?? tab;
     const usedNote = st[tab]
       ? `<p class="wpn-cm-avail-used"><i class="fa-solid fa-circle-exclamation" aria-hidden="true"></i>
            ${esc(slotLabel)} already used this turn.</p>`
       : "";
 
-    const chips = (standard[tab] ?? []).map((name) => {
+    const chips = standard[tab].map((name) => {
       const key = `${tab}:std:${name}`;
       optionCache.set(key, { key, slot: tab, kind: "standard", name });
       return `<button type="button" class="wpn-cm-chip" data-cm-action="option" data-slot="${esc(key)}"
@@ -1977,9 +1996,7 @@
     }).join("");
 
     const empty = !rows && !chips
-      ? `<p class="wpn-cm-avail-none">${tab === USE_TAB.id
-          ? "No usable items."
-          : `Nothing available as a ${esc(slotLabel.toLowerCase())}.`}</p>`
+      ? `<p class="wpn-cm-avail-none">Nothing available as a ${esc(slotLabel.toLowerCase())}.</p>`
       : "";
 
     return `
@@ -2331,8 +2348,11 @@
 
   // GM-only launchers are dropped for players, so the grid stays even. An odd
   // last button then spans both columns instead of sitting half-width.
-  function launchersMarkup(entry = null) {
-    const visible = LAUNCHERS.filter((l) => !l.placement && !(l.gmOnly && !game.user.isGM));
+  // `placements` picks which launchers to draw: [undefined] is the main grid,
+  // ["move"] the Attack / Cast row under Movement.
+  function launchersMarkup(entry = null, placements = [undefined]) {
+    const visible = LAUNCHERS.filter((l) =>
+      placements.includes(l.placement) && !(l.gmOnly && !game.user.isGM));
     return visible
       .map((launcher, i) =>
         launcherMarkup(launcher, {
@@ -2365,6 +2385,26 @@
     return !!actor?.sheet && (game.user.isGM || actor.testUserPermission?.(game.user, "OBSERVER") === true);
   }
 
+  function hpMarkup(actor) {
+    if (!(game.user.isGM || actor.isOwner)) return "";
+    const hp = actorHp(actor);
+    if (!hp) return "";
+    const owned = actor.isOwner === true;
+    const text = `${hp.value} / ${hp.max}${hp.temp ? ` (+${hp.temp} temp)` : ""}`;
+    return `
+      <div class="wpn-cm-hp" title="Hit points: ${esc(text)}">
+        <div class="wpn-cm-hp-row">
+          <button type="button" data-cm-action="hp" data-slot="-1"
+                  title="Lose 1 HP (temp HP first)"${owned && (hp.value > 0 || hp.temp > 0) ? "" : " disabled"}>−</button>
+          <span class="wpn-cm-hp-val">${hp.value}<small>/${hp.max}</small></span>
+          <button type="button" data-cm-action="hp" data-slot="1"
+                  title="Heal 1 HP"${owned && hp.value < hp.max ? "" : " disabled"}>+</button>
+        </div>
+        <span class="wpn-cm-hpbar ${hp.cls}" aria-hidden="true"><span style="width:${hp.pct}%"></span></span>
+        ${hp.temp ? `<span class="wpn-cm-hp-temp">+${hp.temp} temp</span>` : ""}
+      </div>`;
+  }
+
   function hubMarkup() {
     const entry = activeEntry();
 
@@ -2381,7 +2421,7 @@
           </header>
           ${targetsMarkup(null)}
           <p class="wpn-cm-empty">Select a token, assign a character, or start combat.</p>
-          <div class="wpn-cm-grid">${launchersMarkup()}</div>
+          <div class="wpn-cm-grid">${launchersMarkup(null, ["move", undefined])}</div>
           <div class="wpn-cm-foot">
             <div class="wpn-cm-foot-row">${endTurnMarkup()}</div>
             <div class="wpn-cm-foot-row">
@@ -2413,6 +2453,7 @@
       <div class="wpn-cm">
         <header class="wpn-cm-head">
           <img class="wpn-cm-portrait" src="${esc(actor.img || "icons/svg/mystery-man.svg")}" alt="" />
+          ${hpMarkup(actor)}
           <div class="wpn-cm-head-text">
             <div class="wpn-cm-name">${esc(actor.name)}</div>
             <div class="wpn-cm-sub">
@@ -2432,6 +2473,7 @@
         <div class="wpn-cm-slots">${slotsMarkup(entry, optionCounts)}</div>
         ${availableMarkup(entry, optionGroups, standardGroups)}
         ${movementMarkup(entry)}
+        <div class="wpn-cm-grid">${launchersMarkup(entry, ["move"])}</div>
         ${freeMarkup(entry)}
         ${featuresMarkup(entry)}
 
@@ -2778,7 +2820,7 @@
       states()[entry.key] = freshState();
       render();
     } else if (action === "availTab") {
-      if (AVAIL_TABS.some((t) => t.id === btn.dataset.slot)) availTab = btn.dataset.slot;
+      if (FEATURE_SLOTS.includes(btn.dataset.slot)) availTab = btn.dataset.slot;
       render();
     } else if (action === "option") {
       if (busy) return;
@@ -2840,6 +2882,9 @@
       render();
     } else if (action === "post") {
       await postSummary(entry);
+    } else if (action === "hp") {
+      await changeHp(entry.actor, Number(btn.dataset.slot) || 0);
+      render();
     } else if (action === "openSheet") {
       if (!canViewSheet(entry.actor)) return ui.notifications.warn("You cannot view that sheet.");
       entry.actor.sheet?.render(true);

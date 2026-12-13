@@ -415,6 +415,10 @@ owning players' names.
 Foundry v11–v14. ApplicationV2 window on v12+ (no deprecation warnings on v13+),
 classic Dialog on v11. On v12+ close it with the header ✕.
 
+- The header shows the creature's hit points next to its portrait (current /
+  max, temp HP and a bar) with −1 / +1 buttons; damage spends temp HP first.
+  Only the GM and the creature's owners see it. A **Sheet** button opens the
+  character sheet.
 - Tracks action, bonus action, reaction and movement for the current combatant.
 - Movement is counted on every client. v13+ follows the real measured path
   (through the `moveToken` hook), including Ctrl+Z undo. v11/v12 measure a
@@ -425,12 +429,9 @@ classic Dialog on v11. On v12+ close it with the header ✕.
   options are left ("Ready · 7 options"). The **Available** panel below has one
   tab per slot. It opens on the first slot that is still free, and a click pins
   the tab until the turn changes. Each tab lists only what can be used right now:
-  - cantrips, plus prepared spells with a slot of their level or higher left
-    (at-will and innate spells always; unprepared and ritual-only spells never);
   - features with uses left (or no use limit).
-  Weapons are not listed: use the **Attack** tile. A fourth **Use** tab lists
-  usable non-weapon items (consumables in stock, equipped gear, tools), one row
-  per item, tagged with its cost (Action, Bonus, ...).
+  Weapons, spells and items are not listed: use the **Attack** and **Cast**
+  tiles (under Movement) and the **Use an Object** action.
   It also lists standard actions as chips: Dash, Disengage, Dodge, Help, Hide,
   Ready, Search, Use an Object (`CFG.standardActions`). **Cunning Action** adds
   bonus Dash / Disengage / Hide, and an equipped melee weapon adds the
