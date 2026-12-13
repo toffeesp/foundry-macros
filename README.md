@@ -430,10 +430,13 @@ classic Dialog on v11. On v12+ close it with the header ✕.
   tab per slot. It opens on the first slot that is still free, and a click pins
   the tab until the turn changes. Each tab lists only what can be used right now:
   - features with uses left (or no use limit).
-  Weapons, spells and items are not listed: use the **Attack** and **Cast**
-  tiles (under Movement) and the **Use an Object** action.
+  A fourth **Use** tab lists objects to use (consumables in stock, equipped
+  gear, tools), one row per object, tagged with its cost (Action, Bonus, ...).
+  Weapons and spells are not listed: use the **Attack** and **Cast** tiles
+  (under Movement).
   It also lists standard actions as chips: Dash, Disengage, Dodge, Help, Hide,
-  Ready, Search, Use an Object (`CFG.standardActions`). **Cunning Action** adds
+  Ready, Search (`CFG.standardActions`; Use an Object is left out because the
+  Use tab lists the objects). **Cunning Action** adds
   bonus Dash / Disengage / Hide, and an equipped melee weapon adds the
   **Opportunity Attack** reaction. Items are grouped by the activation type of
   each activity, so one item can appear in two tabs.

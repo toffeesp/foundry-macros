@@ -10,8 +10,9 @@
        options are left, and the tabs below list them: features with uses
        left, plus standard actions (Dash, Dodge, ... ; Cunning Action adds
        bonus Dash / Disengage / Hide; a melee weapon adds Opportunity Attack).
-       Weapons, spells and items are not listed: use the Attack and Cast
-       tiles (under Movement) and Use an Object. Click an option to use it.
+       The Use tab lists objects to use (consumables in stock, equipped gear,
+       tools) with their cost. Weapons and spells are not listed: use the
+       Attack and Cast tiles (under Movement). Click an option to use it.
      • Header: portrait, hit points (value / max, temp HP, bar, ±1 buttons;
        GM and owners only) and a button that opens the character sheet.
      • Target panel: this user's current targets, with distance from the
@@ -100,7 +101,8 @@
     featureFilter: "limited",   // "limited" = only features with uses; "active" = also any action/bonus/reaction feature
     autoMarkSlots: true,        // mark action / bonus / reaction when a spell, feature, item or attack is used in combat
     // Standard actions offered in the Action tab (clicking one marks the slot).
-    standardActions: ["Dash", "Disengage", "Dodge", "Help", "Hide", "Ready", "Search", "Use an Object"],
+    // "Use an Object" is left out: the Use tab lists the objects themselves.
+    standardActions: ["Dash", "Disengage", "Dodge", "Help", "Hide", "Ready", "Search"],
     announceStandard: true,     // post "X takes the Dodge action." to chat
     macroNames: {
       attack: ["weapon-attack-damage", "Weapon Attack & Damage", "Attack"],
@@ -1046,6 +1048,49 @@
       .sort((a, b) => order(a.activation) - order(b.activation) || a.item.name.localeCompare(b.item.name));
   }
 
+  // Plain-text item description for hover tooltips. Strips HTML and turns
+  // enrichers (@UUID[...]{Label}, [[/r 1d6]], &Reference[...]) into their text.
+  const DESC_LIMIT = 700;
+  const descCache = new Map();
+
+  function itemDescription(item) {
+    const sys = item?.system ?? {};
+    const raw = typeof sys.description === "string" ? sys.description : sys.description?.value ?? "";
+    if (!raw) return "";
+    const cacheKey = `${item.uuid ?? item.id}:${raw.length}:${raw.slice(0, 32)}`;
+    if (descCache.has(cacheKey)) return descCache.get(cacheKey);
+
+    let html = String(raw)
+      .replace(/@\w+\[[^\]]*\]\{([^}]*)\}/g, "$1")
+      .replace(/&\w+\[([^\]]*)\]/g, "$1")
+      .replace(/@\w+\[([^\]]*)\]/g, (_, ref) => ref.split(/[.|]/).pop().replace(/^\w+=/, ""))
+      .replace(/\[\[\/\w+\s+([^\]]*)\]\](\{([^}]*)\})?/g, (_, roll, __, label) => label || roll)
+      .replace(/\[\[([^\]]*)\]\]/g, "$1")
+      .replace(/<\s*br\s*\/?>/gi, "\n")
+      .replace(/<\s*li[^>]*>/gi, "\n• ")
+      .replace(/<\/\s*(p|div|h[1-6]|li|tr|blockquote|section)\s*>/gi, "\n");
+
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    let text = (doc.body?.textContent ?? "")
+      .replace(/[ \t\u00a0]+/g, " ")
+      .replace(/ *\n */g, "\n")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+    if (text.length > DESC_LIMIT) text = `${text.slice(0, DESC_LIMIT).replace(/\s+\S*$/, "")}…`;
+
+    descCache.set(cacheKey, text);
+    return text;
+  }
+
+  // Hover tooltip attributes: Foundry's own tooltip (data-tooltip), styled
+  // through the wpn-cm-tooltip class so long descriptions wrap.
+  function tipAttrs(item, lead = "") {
+    const desc = itemDescription(item);
+    const text = [lead, desc].filter(Boolean).join("\n\n");
+    if (!text) return "";
+    return ` data-tooltip="${esc(text)}" data-tooltip-class="wpn-cm-tooltip"`;
+  }
+
   async function useFeature(entry, itemId) {
     const actor = entry.actor;
     const item = actor.items?.get?.(itemId);
@@ -1107,11 +1152,15 @@
   // What the actor can do with each slot right now: its items (by the
   // activation type of each activity on 4.x+, of the item on 2.x / 3.x) plus
   // the standard actions everyone has. Only usable things are listed:
-  // features with uses left. Weapons, spells and items are left out: the
-  // Attack and Cast tiles and the "Use an Object" action cover them.
+  // features with uses left. Non-weapon objects (consumables in stock,
+  // equipped gear, tools) go to the separate Use tab. Weapons and spells are
+  // left out: the Attack and Cast tiles cover them.
 
   const OPTION_ITEM_TYPES = ["feat"];
-  const KIND_ORDER = { feat: 2, standard: 7 };
+  const USE_ITEM_TYPES = ["consumable", "equipment", "tool", "loot"];
+  const KIND_ORDER = { feat: 2, consumable: 3, equipment: 4, tool: 5, loot: 6, standard: 7 };
+  const USE_TAB = { id: "use", label: "Use", icon: "fa-hand", cls: "wpn-cm-usetab" };
+  const AVAIL_TABS = [...SLOTS, USE_TAB];
 
   // dnd5e 4.x warns unless Item5e#use gets { legacy: false }; 5.x dropped the
   // legacy path, 2.x / 3.x take (config, options).
@@ -1254,10 +1303,32 @@
   let optionCache = new Map();
 
   function availableOptions(actor) {
-    const groups = { action: [], bonus: [], reaction: [] };
+    const groups = { action: [], bonus: [], reaction: [], use: [] };
     if (!actor?.items) return groups;
 
     for (const item of actor.items) {
+      if (USE_ITEM_TYPES.includes(item.type)) {
+        const activations = itemActivations(item);
+        if (!activations.length || !itemAvailable(actor, item)) continue;
+        // One row per object: several activities leave the choice to the
+        // system's usage dialog.
+        const only = activations.length === 1 ? activations[0] : null;
+        const costs = activations
+          .map((a) => ACTIVATION_LABEL[a.type] ?? a.type)
+          .filter(Boolean);
+        groups.use.push({
+          key: `use:${item.id}:${only?.activityId ?? ""}`,
+          slot: FEATURE_SLOTS.includes(only?.type) ? only.type : null,
+          kind: item.type,
+          itemId: item.id,
+          activityId: only?.activityId ?? null,
+          name: item.name,
+          img: item.img,
+          tag: [optionTag(item), ...new Set(costs)].join(" · "),
+          level: 0
+        });
+        continue;
+      }
       if (!OPTION_ITEM_TYPES.includes(item.type)) continue;
       const activations = itemActivations(item).filter((a) => FEATURE_SLOTS.includes(a.type));
       if (!activations.length || !itemAvailable(actor, item)) continue;
@@ -1276,7 +1347,7 @@
       }
     }
 
-    for (const slot of FEATURE_SLOTS) {
+    for (const slot of [...FEATURE_SLOTS, USE_TAB.id]) {
       groups[slot].sort((a, b) =>
         (KIND_ORDER[a.kind] ?? 9) - (KIND_ORDER[b.kind] ?? 9)
         || a.level - b.level
@@ -1375,6 +1446,7 @@
       --cm-bonus: #94660d;
       --cm-reaction: #2c5f9e;
       --cm-move: #7a5c2e;
+      --cm-use: #6b4c9a;
       display: flex; flex-direction: column; gap: 12px;
       padding: 2px 2px 4px;
       line-height: 1.35;
@@ -1388,6 +1460,10 @@
       width: 44px; height: 44px; flex: 0 0 44px; object-fit: cover;
       border: 1px solid rgba(0, 0, 0, .2); border-radius: 6px;
       background: rgba(0, 0, 0, .05);
+    }
+    #tooltip.wpn-cm-tooltip, .wpn-cm-tooltip {
+      max-width: 340px; text-align: left; white-space: pre-line;
+      font-size: 12px; line-height: 1.4;
     }
     .wpn-cm-head-text { flex: 1 1 auto; min-width: 0; }
     .wpn-cm-hp {
@@ -1444,13 +1520,14 @@
     .wpn-cm-action { --slot: var(--cm-action); }
     .wpn-cm-bonus { --slot: var(--cm-bonus); }
     .wpn-cm-reaction { --slot: var(--cm-reaction); }
+    .wpn-cm-usetab { --slot: var(--cm-use); }
 
     .wpn-cm-avail {
       display: flex; flex-direction: column; gap: 8px;
       padding: 10px 12px; background: rgba(0, 0, 0, .03);
       border: 1px solid rgba(0, 0, 0, .14); border-radius: 5px;
     }
-    .wpn-cm-avail-tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+    .wpn-cm-avail-tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
     .wpn-cm-avail-tab {
       display: flex; align-items: center; justify-content: center; gap: 6px;
       height: auto; min-height: 28px; padding: 4px 8px; margin: 0;
@@ -1963,8 +2040,8 @@
     const tab = availTab ?? SLOTS.find((s) => !st[s.id])?.id ?? "action";
     optionCache = new Map();
 
-    const tabs = SLOTS.map((s) => {
-      const n = groups[s.id].length + standard[s.id].length;
+    const tabs = AVAIL_TABS.map((s) => {
+      const n = groups[s.id].length + (standard[s.id]?.length ?? 0);
       const on = s.id === tab;
       return `<button type="button" class="wpn-cm-avail-tab ${s.cls}${on ? " is-active" : ""}${st[s.id] ? " is-used" : ""}"
                 data-cm-action="availTab" data-slot="${s.id}" aria-pressed="${on}">
@@ -1972,13 +2049,13 @@
       </button>`;
     }).join("");
 
-    const slotLabel = SLOTS.find((s) => s.id === tab)?.label ?? tab;
+    const slotLabel = AVAIL_TABS.find((s) => s.id === tab)?.label ?? tab;
     const usedNote = st[tab]
       ? `<p class="wpn-cm-avail-used"><i class="fa-solid fa-circle-exclamation" aria-hidden="true"></i>
            ${esc(slotLabel)} already used this turn.</p>`
       : "";
 
-    const chips = standard[tab].map((name) => {
+    const chips = (standard[tab] ?? []).map((name) => {
       const key = `${tab}:std:${name}`;
       optionCache.set(key, { key, slot: tab, kind: "standard", name });
       return `<button type="button" class="wpn-cm-chip" data-cm-action="option" data-slot="${esc(key)}"
@@ -1987,8 +2064,9 @@
 
     const rows = groups[tab].map((opt) => {
       optionCache.set(opt.key, opt);
+      const item = entry.actor.items?.get?.(opt.itemId);
       return `<button type="button" class="wpn-cm-opt" data-cm-action="option" data-slot="${esc(opt.key)}"
-                title="Use ${esc(opt.name)}"${owned && !busy ? "" : " disabled"}>
+                aria-label="Use ${esc(opt.name)}"${tipAttrs(item, `Use ${opt.name}`)}${owned && !busy ? "" : " disabled"}>
         <img class="wpn-cm-opt-img" src="${esc(opt.img || "icons/svg/book.svg")}" alt="" />
         <span class="wpn-cm-opt-name">${esc(opt.name)}</span>
         <span class="wpn-cm-opt-tag">${esc(opt.tag)}</span>
@@ -1996,7 +2074,9 @@
     }).join("");
 
     const empty = !rows && !chips
-      ? `<p class="wpn-cm-avail-none">Nothing available as a ${esc(slotLabel.toLowerCase())}.</p>`
+      ? `<p class="wpn-cm-avail-none">${tab === USE_TAB.id
+          ? "No objects to use."
+          : `Nothing available as a ${esc(slotLabel.toLowerCase())}.`}</p>`
       : "";
 
     return `
@@ -2198,9 +2278,9 @@
 
       return `
         <div class="wpn-cm-feat${empty ? " is-empty" : ""}">
-          <img class="wpn-cm-feat-img" src="${esc(item.img || "icons/svg/book.svg")}" alt="" />
-          <span class="wpn-cm-feat-text">
-            <span class="wpn-cm-feat-name" title="${esc(item.name)}">${esc(item.name)}</span>
+          <img class="wpn-cm-feat-img" src="${esc(item.img || "icons/svg/book.svg")}" alt=""${tipAttrs(item, item.name)} />
+          <span class="wpn-cm-feat-text"${tipAttrs(item, item.name)}>
+            <span class="wpn-cm-feat-name">${esc(item.name)}</span>
             <span class="wpn-cm-feat-sub">${esc(sub)}${slotNote}</span>
           </span>
           <span class="wpn-cm-feat-uses">${usesHtml}</span>
@@ -2820,7 +2900,7 @@
       states()[entry.key] = freshState();
       render();
     } else if (action === "availTab") {
-      if (FEATURE_SLOTS.includes(btn.dataset.slot)) availTab = btn.dataset.slot;
+      if (AVAIL_TABS.some((t) => t.id === btn.dataset.slot)) availTab = btn.dataset.slot;
       render();
     } else if (action === "option") {
       if (busy) return;
