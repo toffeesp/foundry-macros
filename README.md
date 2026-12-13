@@ -425,11 +425,12 @@ classic Dialog on v11. On v12+ close it with the header ✕.
   options are left ("Ready · 7 options"). The **Available** panel below has one
   tab per slot. It opens on the first slot that is still free, and a click pins
   the tab until the turn changes. Each tab lists only what can be used right now:
-  - equipped weapons and gear;
   - cantrips, plus prepared spells with a slot of their level or higher left
     (at-will and innate spells always; unprepared and ritual-only spells never);
-  - features with uses left (or no use limit);
-  - consumables in stock.
+  - features with uses left (or no use limit).
+  Weapons are not listed: use the **Attack** tile. A fourth **Use** tab lists
+  usable non-weapon items (consumables in stock, equipped gear, tools), one row
+  per item, tagged with its cost (Action, Bonus, ...).
   It also lists standard actions as chips: Dash, Disengage, Dodge, Help, Hide,
   Ready, Search, Use an Object (`CFG.standardActions`). **Cunning Action** adds
   bonus Dash / Disengage / Hide, and an equipped melee weapon adds the
@@ -437,8 +438,6 @@ classic Dialog on v11. On v12+ close it with the header ✕.
   each activity, so one item can appear in two tabs.
   - Click an item to use it through the system, the same as from the sheet.
     In combat its slot is marked automatically.
-  - Click a weapon to attack with it straight away through the weapon macro
-    (no picker).
   - **Opportunity Attack** opens the weapon picker; that attack marks the
     Reaction, not the Action.
   - A standard action chip marks its slot (Dash also doubles movement). With

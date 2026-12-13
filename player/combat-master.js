@@ -7,11 +7,12 @@
        interaction / movement, with automatic movement measurement and an
        automatic reset when a combatant's turn begins.
      • Available panel: each Action / Bonus / Reaction box shows how many
-       options are left, and the tabs below list them: equipped weapons,
-       prepared spells with a slot left, features with uses left, consumables
-       in stock, plus standard actions (Dash, Dodge, ... ; Cunning Action adds
-       bonus Dash / Disengage / Hide; a melee weapon adds Opportunity Attack).
-       Click one to use it. Weapons go through the weapon macro, preselected.
+       options are left, and the tabs below list them: prepared spells with a
+       slot left, features with uses left, plus standard actions (Dash, Dodge,
+       ... ; Cunning Action adds bonus Dash / Disengage / Hide; a melee weapon
+       adds Opportunity Attack). The Use tab lists usable non-weapon items
+       (consumables in stock, equipped gear, tools) with their cost. Weapons
+       are not listed: use the Attack tile. Click an option to use it.
      • Target panel: this user's current targets, with distance from the
        window's token, disposition, a health bar without numbers, and AC for
        the GM and owners. Click a
@@ -1073,12 +1074,16 @@
   // What the actor can do with each slot right now: its items (by the
   // activation type of each activity on 4.x+, of the item on 2.x / 3.x) plus
   // the standard actions everyone has. Only usable things are listed:
-  // equipped weapons and gear, prepared spells with a slot left (cantrips,
-  // at-will and innate spells always), features with uses left, consumables
-  // in stock.
+  // prepared spells with a slot left (cantrips, at-will and innate spells
+  // always), features with uses left. Non-weapon items (consumables in stock,
+  // equipped gear, tools) go to the separate Use tab. Weapons are left out:
+  // the Attack tile covers them.
 
-  const OPTION_ITEM_TYPES = ["weapon", "spell", "feat", "consumable", "equipment"];
-  const KIND_ORDER = { weapon: 0, spell: 1, feat: 2, consumable: 3, equipment: 4, standard: 5 };
+  const OPTION_ITEM_TYPES = ["spell", "feat"];
+  const USE_ITEM_TYPES = ["consumable", "equipment", "tool", "loot"];
+  const KIND_ORDER = { spell: 1, feat: 2, consumable: 3, equipment: 4, tool: 5, loot: 6, standard: 7 };
+  const USE_TAB = { id: "use", label: "Use", icon: "fa-hand", cls: "wpn-cm-use" };
+  const AVAIL_TABS = [...SLOTS, USE_TAB];
 
   // dnd5e 4.x warns unless Item5e#use gets { legacy: false }; 5.x dropped the
   // legacy path, 2.x / 3.x take (config, options).
@@ -1221,10 +1226,32 @@
   let optionCache = new Map();
 
   function availableOptions(actor) {
-    const groups = { action: [], bonus: [], reaction: [] };
+    const groups = { action: [], bonus: [], reaction: [], use: [] };
     if (!actor?.items) return groups;
 
     for (const item of actor.items) {
+      if (USE_ITEM_TYPES.includes(item.type)) {
+        const activations = itemActivations(item);
+        if (!activations.length || !itemAvailable(actor, item)) continue;
+        // One row per item: several activities leave the choice to the
+        // system's usage dialog.
+        const only = activations.length === 1 ? activations[0] : null;
+        const costs = activations
+          .map((a) => ACTIVATION_LABEL[a.type] ?? a.type)
+          .filter(Boolean);
+        groups.use.push({
+          key: `use:${item.id}:${only?.activityId ?? ""}`,
+          slot: FEATURE_SLOTS.includes(only?.type) ? only.type : null,
+          kind: item.type,
+          itemId: item.id,
+          activityId: only?.activityId ?? null,
+          name: item.name,
+          img: item.img,
+          tag: [optionTag(item), ...new Set(costs)].join(" · "),
+          level: 0
+        });
+        continue;
+      }
       if (!OPTION_ITEM_TYPES.includes(item.type)) continue;
       const activations = itemActivations(item).filter((a) => FEATURE_SLOTS.includes(a.type));
       if (!activations.length || !itemAvailable(actor, item)) continue;
@@ -1243,7 +1270,7 @@
       }
     }
 
-    for (const slot of FEATURE_SLOTS) {
+    for (const slot of [...FEATURE_SLOTS, USE_TAB.id]) {
       groups[slot].sort((a, b) =>
         (KIND_ORDER[a.kind] ?? 9) - (KIND_ORDER[b.kind] ?? 9)
         || a.level - b.level
@@ -1291,12 +1318,6 @@
     const item = entry.actor.items?.get?.(opt.itemId);
     if (!item) return ui.notifications.warn("That item no longer exists.");
 
-    // Weapon attacks go through the weapon macro, preselected, so they get
-    // its hit / damage / apply card. The macro stamps the slot on the card.
-    if (opt.kind === "weapon" && resolveMacro("attack")) {
-      return launch("attack", { itemId: item.id, slot: opt.slot });
-    }
-
     // launch() keeps its own busy flag, so only the direct use sets it here.
     busy = "option";
     render();
@@ -1336,11 +1357,19 @@
   /* ------------------------------- styles --------------------------------- */
 
   const style = `
+    /* Keep the window on screen and scroll its body when content is taller. */
+    .wpn-combat-master { max-height: calc(100vh - 20px); }
+    .wpn-combat-master .window-content {
+      min-height: 0; overflow-x: hidden; overflow-y: auto;
+      scrollbar-gutter: stable; scrollbar-width: thin;
+    }
+
     .wpn-cm {
       --cm-action: #1a7f37;
       --cm-bonus: #94660d;
       --cm-reaction: #2c5f9e;
       --cm-move: #7a5c2e;
+      --cm-use: #6b4c9a;
       display: flex; flex-direction: column; gap: 12px;
       padding: 2px 2px 4px;
       line-height: 1.35;
@@ -1355,6 +1384,13 @@
       border: 1px solid rgba(0, 0, 0, .2); border-radius: 6px;
       background: rgba(0, 0, 0, .05);
     }
+    .wpn-cm-head-text { flex: 1 1 auto; min-width: 0; }
+    .wpn-cm-sheet {
+      flex: 0 0 auto; align-self: flex-start;
+      width: auto; height: auto; min-height: 0; margin: 0; padding: 3px 8px;
+      font-size: .8em; line-height: 1.2; white-space: nowrap; cursor: pointer;
+    }
+    .wpn-cm-sheet i { margin-right: 4px; }
     .wpn-cm-name { font-size: 1.05em; font-weight: 700; line-height: 1.2; }
     .wpn-cm-sub {
       display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
@@ -1388,13 +1424,14 @@
     .wpn-cm-action { --slot: var(--cm-action); }
     .wpn-cm-bonus { --slot: var(--cm-bonus); }
     .wpn-cm-reaction { --slot: var(--cm-reaction); }
+    .wpn-cm-use { --slot: var(--cm-use); }
 
     .wpn-cm-avail {
       display: flex; flex-direction: column; gap: 8px;
       padding: 10px 12px; background: rgba(0, 0, 0, .03);
       border: 1px solid rgba(0, 0, 0, .14); border-radius: 5px;
     }
-    .wpn-cm-avail-tabs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+    .wpn-cm-avail-tabs { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
     .wpn-cm-avail-tab {
       display: flex; align-items: center; justify-content: center; gap: 6px;
       height: auto; min-height: 28px; padding: 4px 8px; margin: 0;
@@ -1907,8 +1944,8 @@
     const tab = availTab ?? SLOTS.find((s) => !st[s.id])?.id ?? "action";
     optionCache = new Map();
 
-    const tabs = SLOTS.map((s) => {
-      const n = groups[s.id].length + standard[s.id].length;
+    const tabs = AVAIL_TABS.map((s) => {
+      const n = groups[s.id].length + (standard[s.id]?.length ?? 0);
       const on = s.id === tab;
       return `<button type="button" class="wpn-cm-avail-tab ${s.cls}${on ? " is-active" : ""}${st[s.id] ? " is-used" : ""}"
                 data-cm-action="availTab" data-slot="${s.id}" aria-pressed="${on}">
@@ -1916,13 +1953,13 @@
       </button>`;
     }).join("");
 
-    const slotLabel = SLOTS.find((s) => s.id === tab)?.label ?? tab;
+    const slotLabel = AVAIL_TABS.find((s) => s.id === tab)?.label ?? tab;
     const usedNote = st[tab]
       ? `<p class="wpn-cm-avail-used"><i class="fa-solid fa-circle-exclamation" aria-hidden="true"></i>
            ${esc(slotLabel)} already used this turn.</p>`
       : "";
 
-    const chips = standard[tab].map((name) => {
+    const chips = (standard[tab] ?? []).map((name) => {
       const key = `${tab}:std:${name}`;
       optionCache.set(key, { key, slot: tab, kind: "standard", name });
       return `<button type="button" class="wpn-cm-chip" data-cm-action="option" data-slot="${esc(key)}"
@@ -1940,7 +1977,9 @@
     }).join("");
 
     const empty = !rows && !chips
-      ? `<p class="wpn-cm-avail-none">Nothing available as a ${esc(slotLabel.toLowerCase())}.</p>`
+      ? `<p class="wpn-cm-avail-none">${tab === USE_TAB.id
+          ? "No usable items."
+          : `Nothing available as a ${esc(slotLabel.toLowerCase())}.`}</p>`
       : "";
 
     return `
@@ -2322,6 +2361,10 @@
     </button>`;
   }
 
+  function canViewSheet(actor) {
+    return !!actor?.sheet && (game.user.isGM || actor.testUserPermission?.(game.user, "OBSERVER") === true);
+  }
+
   function hubMarkup() {
     const entry = activeEntry();
 
@@ -2370,7 +2413,7 @@
       <div class="wpn-cm">
         <header class="wpn-cm-head">
           <img class="wpn-cm-portrait" src="${esc(actor.img || "icons/svg/mystery-man.svg")}" alt="" />
-          <div>
+          <div class="wpn-cm-head-text">
             <div class="wpn-cm-name">${esc(actor.name)}</div>
             <div class="wpn-cm-sub">
               <span>${esc(combatLine(actor))}</span>
@@ -2378,6 +2421,10 @@
                 ? `<span class="wpn-cm-badge">Acting now</span>` : ""}
             </div>
           </div>
+          <button type="button" class="wpn-cm-sheet" data-cm-action="openSheet"
+                  title="Open ${esc(actor.name)}'s character sheet"${canViewSheet(actor) ? "" : " disabled"}>
+            <i class="fa-solid fa-id-card" aria-hidden="true"></i>Sheet
+          </button>
         </header>
 
         ${targetsMarkup(entry)}
@@ -2483,7 +2530,19 @@
         }
       : null;
 
+    // Keep the scroll positions of the window and its inner lists.
+    const scroller = root.querySelector(".window-content");
+    const scrollTop = scroller?.scrollTop ?? 0;
+    const LISTS = [".wpn-cm-opts", ".wpn-cm-feats-list"];
+    const listTops = LISTS.map((sel) => body.querySelector(sel)?.scrollTop ?? 0);
+
     body.innerHTML = content();
+
+    if (scroller) scroller.scrollTop = scrollTop;
+    LISTS.forEach((sel, i) => {
+      const el = body.querySelector(sel);
+      if (el) el.scrollTop = listTops[i];
+    });
 
     const title = root.querySelector(".window-title");
     if (title) title.textContent = windowTitle();
@@ -2719,7 +2778,7 @@
       states()[entry.key] = freshState();
       render();
     } else if (action === "availTab") {
-      if (FEATURE_SLOTS.includes(btn.dataset.slot)) availTab = btn.dataset.slot;
+      if (AVAIL_TABS.some((t) => t.id === btn.dataset.slot)) availTab = btn.dataset.slot;
       render();
     } else if (action === "option") {
       if (busy) return;
@@ -2781,6 +2840,9 @@
       render();
     } else if (action === "post") {
       await postSummary(entry);
+    } else if (action === "openSheet") {
+      if (!canViewSheet(entry.actor)) return ui.notifications.warn("You cannot view that sheet.");
+      entry.actor.sheet?.render(true);
     } else if (action === "refresh") {
       render();
     } else if (action === "diagnose") {
