@@ -37,6 +37,15 @@ export const MACROS = [
     installer: true
   },
   {
+    key: "sf2e-turn-guide",
+    name: "sf2e-turn-guide",
+    aliases: ["SF2e Turn Guide", "Turn Guide (SF2e)"],
+    file: "player/sf2e-turn-guide.js",
+    img: "icons/svg/combat.svg",
+    players: true,
+    installer: false
+  },
+  {
     key: "save",
     name: "roll-saving-throw",
     aliases: [

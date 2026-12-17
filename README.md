@@ -6,6 +6,7 @@
 | `end-turn.js` | End the current turn and advance the combat tracker |
 | `end-combat.js` | GM: end the encounter, reset trackers, clean up the scene |
 | `combat-master.js` | Combat window: actions, movement, and launch tiles for the other macros |
+| `sf2e-turn-guide.js` | Starfinder 2e: step-by-step turn window (Start → Target → Act → End) |
 | `opportunity-attacks.js` | GM: watch movement and prompt opportunity attacks |
 | `cast-spell.js` | Spell picker that casts through the system |
 | `roll-saving-throw.js` | Saving throw for every selected token |
@@ -538,6 +539,43 @@ The installer is generated. After editing any bundled macro, rebuild it:
 ```
 node tools/build-installer.mjs
 ```
+
+---
+
+## Turn guide, Starfinder 2e (sf2e-turn-guide.js)
+
+Foundry v13–v14, Starfinder 2e (`sf2e`); also runs on Pathfinder 2e. One
+self-contained macro with no companion macros. It is not part of the installer
+or the module bundle.
+
+The four steps sit in a row at the top. **Back** / **Next** walk through them in
+order, and a click on a step jumps to it.
+
+1. **Start**: portrait, HP, temp HP, AC, shield, conditions, and the actions
+   this turn (3, minus slowed / stunned, plus quickened). Dying creatures get a
+   **Roll Recovery check** button.
+2. **Target**: visible enemies sorted by distance, plus your current targets.
+   Click the box to target or untarget. **Nearest** targets the closest enemy
+   only.
+3. **Act**: action pips (click one to correct it) and a reaction toggle.
+   - **Strikes**: the system's own attack variants, MAP included. The variant
+     that matches the attacks made this turn is highlighted. After an attack,
+     **Damage** / **Critical** show on that weapon. ▸ opens auxiliary actions
+     (Reload, Draw, grip changes).
+   - **Basic actions**: Stride, Step, Take Cover, Raise a Shield (with a
+     shield), Interact, Seek, Demoralize (needs a target), Stand or Drop Prone,
+     Escape (when held). Each runs `game.pf2e.actions` when the action exists,
+     else posts a chat line, then spends its cost.
+   - **Cast a spell** opens the sheet, then asks for the cost. **Other** takes
+     any cost, free or reaction, with an optional name.
+4. **End**: turn log, **Post summary**, **End turn** (`Combat#nextTurn`),
+   **New turn**.
+
+- State is per client, keyed by combatant. Actions and the reaction reset when
+  that creature's turn starts.
+- A cancelled attack dialog spends nothing. A cancelled basic action still
+  spends; click a pip to give it back.
+- Damage is applied from the system's damage chat card.
 
 ---
 
