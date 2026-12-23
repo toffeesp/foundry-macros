@@ -127,9 +127,11 @@ macro applies a flat total.
   apply it. The amounts come from the card's flags and are checked against its
   dice. The `wpn-macro.applied` flag is written before the damage is applied and
   rolled back on failure, so a second click (or a reloaded chat log) cannot apply
-  the same hit twice. Applying also rewrites the card to show the new HP. The GM
-  client must have run this macro once in the session — that is what installs the
-  card's click listener.
+  the same hit twice. Applying also rewrites the card to show the new HP.
+  With the **Foundry Macros** module enabled, the card button handlers are
+  armed automatically at startup, so the GM does not need to run this macro
+  first. When the macro is installed standalone, the GM client must have run it
+  once in the session — that is what installs the card's click listener.
 
 ## Dice So Nice
 Both the attack and the damage roll are sent to Dice So Nice explicitly with
@@ -186,7 +188,10 @@ Edit `CFG` at the top of the macro:
 - Chat cards use inline styles, so they look the same on every client.
 - Card buttons use one delegated `document` click listener that looks up the
   current handler on `game` at click time, so re-running the macro after an edit
-  immediately uses the new code. After a page reload, run the macro once to
+  immediately uses the new code. The **Foundry Macros** module arms the handlers
+  at startup (it runs the bundled Weapon Attack script in arm-only mode without
+  opening the picker), so the buttons work after a reload without launching the
+  macro. When installed standalone, run the macro once after a page reload to
   re-arm the listener.
 - Cards made by versions before 2026-11-15 refuse and ask you to re-roll the
   attack.

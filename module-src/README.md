@@ -37,6 +37,13 @@ Replace the module folder with the new build and restart Foundry. The next GM
 login prompts to update. **Replace macros that differ from the bundle** is off
 by default, because it overwrites your edits.
 
+## Macro card buttons
+
+Weapon Attack cards use delegated Roll Damage / GM Apply buttons from
+`player/weapon-attack-damage.js`. The module arms those handlers at startup by
+loading the bundled attack script in arm-only mode, so the buttons work without
+running the macro first in the session.
+
 ## Permissions
 
 - Player macros get default ownership *Observer* when the option is checked.

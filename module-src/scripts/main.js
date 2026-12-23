@@ -18,6 +18,9 @@ import { BUNDLE_HASH, MACROS } from "./manifest.js";
 const MODULE_ID = "foundry-macros";
 const INSTALLED_KEY = "installedBundle";
 const FOLDER_NAME = "Foundry Macros";
+const ATTACK_ARM_KEY = "__wpnArmOnly";
+
+let armPromise = null;
 
 const levels = () => CONST.DOCUMENT_OWNERSHIP_LEVELS ?? { NONE: 0, LIMITED: 1, OBSERVER: 2, OWNER: 3 };
 const playerRole = () => (CONST.USER_ROLES ?? { PLAYER: 1 }).PLAYER;
@@ -66,6 +69,51 @@ async function loadBundle() {
 }
 
 const macros = () => game.macros?.contents ?? Array.from(game.macros ?? []);
+
+// The Roll Damage / GM Apply buttons on Weapon Attack cards use delegated
+// handlers that weapon-attack-damage.js normally installs when it is run. Run
+// the bundled script once in arm-only mode at startup so a GM (or a player who
+// reloaded) can use the buttons without having launched the macro first.
+function armWeaponCardHandlers() {
+  if (typeof game.__wpnApplyHandler === "function"
+      && typeof game.__wpnDamageHandler === "function"
+      && typeof game.__wpnAttackHandler === "function") {
+    return Promise.resolve(true);
+  }
+  if (game.system?.id !== "dnd5e" || typeof document === "undefined") return Promise.resolve(false);
+  if (armPromise) return armPromise;
+
+  armPromise = (async () => {
+    try {
+      const url = new URL("../macros/attack.js", import.meta.url);
+      url.searchParams.set("v", moduleVersion());
+      const response = await fetch(url, { cache: "no-cache" });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const command = (await response.text()).replace(/\r\n/g, "\n");
+      const AsyncFunction = foundry.utils?.AsyncFunction
+        ?? Object.getPrototypeOf(async function () {}).constructor;
+      const fn = new AsyncFunction(
+        "speaker", "actor", "token", "character", "scope",
+        `{${command}\n}`
+      );
+      game[ATTACK_ARM_KEY] = true;
+      try {
+        await fn.call(null, undefined, undefined, undefined, undefined, {});
+      } finally {
+        delete game[ATTACK_ARM_KEY];
+      }
+      if (typeof game.__wpnApplyHandler !== "function") throw new Error("handlers were not registered");
+      return true;
+    } catch (err) {
+      console.warn(`${MODULE_ID} | could not prepare the Weapon Attack card buttons:`, err);
+      return false;
+    } finally {
+      armPromise = null;
+    }
+  })();
+
+  return armPromise;
+}
 
 // Exact name first, then the aliases, in the order the launchers try them.
 function findExisting(entry) {
@@ -333,6 +381,10 @@ Hooks.once("ready", () => {
   };
 
   game.foundryMacros = api;
+
+  // Harmless on clients that never touch a Weapon Attack card; it keeps the
+  // Roll Damage / GM Apply buttons working without running the macro first.
+  void armWeaponCardHandlers();
 
   if (!game.user.isGM) return;
 

@@ -1343,6 +1343,11 @@ game.__wpnAttackHandler = safely(handleWeaponRow);
 ensureStyle("wpn-macro-card-style", cardHoverStyle);
 installDsnSkipFallback();
 
+// The Foundry Macros module loads this script in arm-only mode at startup
+// (game.__wpnArmOnly) so the card buttons (including the GM Apply button) work
+// without running this macro first in the session. Stop before the picker.
+if (game.__wpnArmOnly) return;
+
 /* ------------------------------- main ------------------------------------ */
 
 // Combat master publishes the actor it is showing (valid for 5 seconds) and
