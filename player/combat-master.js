@@ -7,12 +7,15 @@
        interaction / movement, with automatic movement measurement and an
        automatic reset when a combatant's turn begins.
      • Available panel: each Action / Bonus / Reaction box shows how many
-       options are left, and the tabs below list them: features with uses
-       left, plus standard actions (Dash, Dodge, ... ; Cunning Action adds
-       bonus Dash / Disengage / Hide; a melee weapon adds Opportunity Attack).
-       The Use tab lists objects to use (consumables in stock, equipped gear,
-       tools) with their cost. Weapons and spells are not listed: use the
-       Attack and Cast tiles (under Movement). Click an option to use it.
+       options are left, and the tabs below list them: weapon attacks,
+       features with uses left, plus standard actions (Dash, Dodge, ... ;
+       Cunning Action adds bonus Dash / Disengage / Hide; a melee weapon adds
+       Opportunity Attack). The Use tab lists objects to use (consumables in
+       stock, equipped gear, tools) with their cost. Spells are not listed:
+       use the Cast tile (under Movement). Clicking a weapon option rolls that
+       weapon through the weapon macro (the same card as the Attack tile).
+       Natural / unarmed weapons such as Unarmed Strike are listed even when
+       the system leaves them unequipped. Click an option to use it.
      • Header: portrait, hit points (value / max, temp HP, bar, ±1 buttons;
        GM and owners only) and a button that opens the character sheet.
      • Target panel: this user's current targets, with distance from the
@@ -1152,13 +1155,15 @@
   // What the actor can do with each slot right now: its items (by the
   // activation type of each activity on 4.x+, of the item on 2.x / 3.x) plus
   // the standard actions everyone has. Only usable things are listed:
-  // features with uses left. Non-weapon objects (consumables in stock,
-  // equipped gear, tools) go to the separate Use tab. Weapons and spells are
-  // left out: the Attack and Cast tiles cover them.
+  // weapon attacks (equipped weapons, plus natural / unarmed weapons such as
+  // Unarmed Strike even when the system leaves them unequipped) and features
+  // with uses left. Non-weapon objects (consumables in stock, equipped gear,
+  // tools) go to the separate Use tab. Spells are left out: the Cast tile
+  // covers them.
 
-  const OPTION_ITEM_TYPES = ["feat"];
+  const OPTION_ITEM_TYPES = ["weapon", "feat"];
   const USE_ITEM_TYPES = ["consumable", "equipment", "tool", "loot"];
-  const KIND_ORDER = { feat: 2, consumable: 3, equipment: 4, tool: 5, loot: 6, standard: 7 };
+  const KIND_ORDER = { weapon: 1, feat: 2, consumable: 3, equipment: 4, tool: 5, loot: 6, standard: 7 };
   const USE_TAB = { id: "use", label: "Use", icon: "fa-hand", cls: "wpn-cm-usetab" };
   const AVAIL_TABS = [...SLOTS, USE_TAB];
 
@@ -1410,6 +1415,12 @@
 
     const item = entry.actor.items?.get?.(opt.itemId);
     if (!item) return ui.notifications.warn("That item no longer exists.");
+
+    // Weapon attacks go through the weapon macro, preselected, so they get
+    // its hit / damage / apply card. The macro stamps the slot on the card.
+    if (opt.kind === "weapon" && resolveMacro("attack")) {
+      return launch("attack", { itemId: item.id, slot: opt.slot });
+    }
 
     // launch() keeps its own busy flag, so only the direct use sets it here.
     busy = "option";

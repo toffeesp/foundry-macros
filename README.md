@@ -435,18 +435,21 @@ classic Dialog on v11. On v12+ close it with the header ✕.
   options are left ("Ready · 7 options"). The **Available** panel below has one
   tab per slot. It opens on the first slot that is still free, and a click pins
   the tab until the turn changes. Each tab lists only what can be used right now:
+  - weapon attacks: equipped weapons, plus natural / unarmed weapons such as
+    Unarmed Strike even when the system leaves them unequipped;
   - features with uses left (or no use limit).
   A fourth **Use** tab lists objects to use (consumables in stock, equipped
   gear, tools), one row per object, tagged with its cost (Action, Bonus, ...).
-  Weapons and spells are not listed: use the **Attack** and **Cast** tiles
-  (under Movement).
+  Spells are not listed: use the **Cast** tile (under Movement).
   It also lists standard actions as chips: Dash, Disengage, Dodge, Help, Hide,
   Ready, Search (`CFG.standardActions`; Use an Object is left out because the
   Use tab lists the objects). **Cunning Action** adds
-  bonus Dash / Disengage / Hide, and an equipped melee weapon adds the
-  **Opportunity Attack** reaction (natural / unarmed weapons such as Unarmed
-  Strike count even when the system leaves them unequipped). Items are grouped
-  by the activation type of each activity, so one item can appear in two tabs.
+  bonus Dash / Disengage / Hide, and a melee weapon adds the **Opportunity
+  Attack** reaction (natural / unarmed weapons such as Unarmed Strike count
+  even when the system leaves them unequipped). Items are grouped by the
+  activation type of each activity, so one item can appear in two tabs.
+  - Clicking a weapon option rolls that weapon through the weapon macro (the
+    same card as the **Attack** tile) and marks its activation slot.
   - Click an item to use it through the system, the same as from the sheet.
     In combat its slot is marked automatically.
   - **Opportunity Attack** opens the weapon picker; that attack marks the
