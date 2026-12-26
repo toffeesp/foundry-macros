@@ -140,6 +140,20 @@ function attackActivity(item) {
   }
 }
 
+// Unarmed and natural weapons are always available even when the item is not
+// equipped (dnd5e's own Unarmed Strike items ship with equipped: false).
+function alwaysAvailableWeapon(item) {
+  if (item?.type !== "weapon") return false;
+  if (item.system?.type?.value === "natural") return true;
+  try {
+    const acts = item.system?.activities;
+    const all = acts ? (typeof acts.values === "function" ? [...acts.values()] : Object.values(acts)) : [];
+    return all.some((a) => a?.attack?.type?.classification === "unarmed");
+  } catch (err) {
+    return false;
+  }
+}
+
 function rollDataFor(item, activity) {
   try {
     return activity?.getRollData?.() ?? item.getRollData?.() ?? item.actor?.getRollData?.() ?? {};
@@ -1388,12 +1402,13 @@ if (presetWeapon?.type === "weapon") {
   return;
 }
 
+const isReady = (i) => i.system?.equipped === true || alwaysAvailableWeapon(i);
 const weapons = actor.items
   .filter((i) => i.type === "weapon")
-  .filter((i) => (CFG.onlyEquipped ? i.system?.equipped === true : true))
+  .filter((i) => (CFG.onlyEquipped ? isReady(i) : true))
   .sort((a, b) => {
     // Equipped weapons first, then alphabetical.
-    const equipped = Number(b.system?.equipped === true) - Number(a.system?.equipped === true);
+    const equipped = Number(isReady(b)) - Number(isReady(a));
     return equipped || a.name.localeCompare(b.name);
   });
 
@@ -1420,7 +1435,7 @@ const attackerRef = actorRef(actor);
 const rows = weapons.map((w) => {
   const { parts } = damageParts(w);
   const type = parts[0]?.type ?? "";
-  const stowed = w.system?.equipped === false;
+  const stowed = w.system?.equipped === false && !alwaysAvailableWeapon(w);
   const range = weaponRange(w);
   const verdict = rangeVerdict(range, rangeCtx);
   const rangeTag = verdict

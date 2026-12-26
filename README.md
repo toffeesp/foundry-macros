@@ -176,7 +176,7 @@ Edit `CFG` at the top of the macro:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `onlyEquipped` | `false` | list only equipped weapons |
+| `onlyEquipped` | `false` | list only equipped weapons (natural / unarmed weapons such as Unarmed Strike always count as equipped and are never shown as Stowed) |
 | `requireTarget` | `false` | refuse to roll without a target |
 | `autoApplyDamage` | `true` | `false` = roll and post damage without applying it |
 | `diceSoNice` | `true` | `false` = suppress the 3D dice animation |
@@ -444,8 +444,9 @@ classic Dialog on v11. On v12+ close it with the header ✕.
   Ready, Search (`CFG.standardActions`; Use an Object is left out because the
   Use tab lists the objects). **Cunning Action** adds
   bonus Dash / Disengage / Hide, and an equipped melee weapon adds the
-  **Opportunity Attack** reaction. Items are grouped by the activation type of
-  each activity, so one item can appear in two tabs.
+  **Opportunity Attack** reaction (natural / unarmed weapons such as Unarmed
+  Strike count even when the system leaves them unequipped). Items are grouped
+  by the activation type of each activity, so one item can appear in two tabs.
   - Click an item to use it through the system, the same as from the sheet.
     In combat its slot is marked automatically.
   - **Opportunity Attack** opens the weapon picker; that attack marks the

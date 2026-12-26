@@ -1249,7 +1249,8 @@
 
   function itemAvailable(actor, item) {
     const sys = item.system ?? {};
-    if ((item.type === "weapon" || item.type === "equipment") && sys.equipped === false) return false;
+    if ((item.type === "weapon" || item.type === "equipment")
+        && sys.equipped === false && !alwaysAvailableWeapon(item)) return false;
 
     const qty = Number(sys.quantity);
     if (item.type === "consumable" && Number.isFinite(qty) && qty <= 0) return false;
@@ -1280,9 +1281,24 @@
 
   const hasItemNamed = (actor, re) => actor.items?.some?.((i) => re.test(i.name ?? ""));
 
+  // dnd5e's own Unarmed Strike items (classes24, equipment24, actors24) are
+  // natural weapons with equipped: false. They are always available, so the
+  // equipped flag must not hide them.
+  function alwaysAvailableWeapon(item) {
+    if (item?.type !== "weapon") return false;
+    if (item.system?.type?.value === "natural") return true;
+    try {
+      const acts = item.system?.activities;
+      const all = acts ? (typeof acts.values === "function" ? [...acts.values()] : Object.values(acts)) : [];
+      return all.some((a) => a?.attack?.type?.classification === "unarmed");
+    } catch {
+      return false;
+    }
+  }
+
   function hasMeleeWeapon(actor) {
     return actor.items?.some?.((i) => {
-      if (i.type !== "weapon" || i.system?.equipped === false) return false;
+      if (i.type !== "weapon" || (i.system?.equipped === false && !alwaysAvailableWeapon(i))) return false;
       const t = firstActivity(i)?.attack?.type?.value;
       if (t) return t === "melee";
       if (i.system?.actionType) return i.system.actionType === "mwak";
