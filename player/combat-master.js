@@ -6,16 +6,16 @@
      • Action economy tracker: action / bonus action / reaction / free object
        interaction / movement, with automatic movement measurement and an
        automatic reset when a combatant's turn begins.
-     • Available panel: each Action / Bonus / Reaction box shows how many
-       options are left, and the tabs below list them: weapon attacks,
-       features with uses left, plus standard actions (Dash, Dodge, ... ;
-       Cunning Action adds bonus Dash / Disengage / Hide; a melee weapon adds
-       Opportunity Attack). The Use tab lists objects to use (consumables in
-       stock, equipped gear, tools) with their cost. Spells are not listed:
-       use the Cast tile (under Movement). Clicking a weapon option rolls that
-       weapon through the weapon macro (the same card as the Attack tile).
-       Natural / unarmed weapons such as Unarmed Strike are listed even when
-       the system leaves them unequipped. Click an option to use it.
+      • Available panel: each Action / Bonus / Reaction box shows how many
+        options are left, and the tabs below list them: features with uses
+        left, the Unarmed Strike, plus standard actions (Dash, Dodge, ... ;
+        Cunning Action adds bonus Dash / Disengage / Hide; a melee weapon adds
+        Opportunity Attack). Other weapons are rolled from the Attack tile (the
+        weapon picker), which also lists the Unarmed Strike. The Use tab lists
+        objects to use (consumables in stock, equipped gear, tools) with their
+        cost. Spells are not listed: use the Cast tile (under Movement).
+        Clicking the Unarmed Strike rolls it through the weapon macro (the same
+        card as the Attack tile). Click an option to use it.
      • Header: portrait, hit points (value / max, temp HP, bar, ±1 buttons;
        GM and owners only) and a button that opens the character sheet.
      • Target panel: this user's current targets, with distance from the
@@ -1155,13 +1155,24 @@
   // What the actor can do with each slot right now: its items (by the
   // activation type of each activity on 4.x+, of the item on 2.x / 3.x) plus
   // the standard actions everyone has. Only usable things are listed:
-  // weapon attacks (equipped weapons, plus natural / unarmed weapons such as
-  // Unarmed Strike even when the system leaves them unequipped) and features
-  // with uses left. Non-weapon objects (consumables in stock, equipped gear,
+  // the Unarmed Strike (even when the system leaves it unequipped) and features
+  // with uses left. Other weapons go through the Attack tile's picker. Non-weapon objects (consumables in stock, equipped gear,
   // tools) go to the separate Use tab. Spells are left out: the Cast tile
   // covers them.
 
   const OPTION_ITEM_TYPES = ["weapon", "feat"];
+  // Weapons are attacked from the Attack tile (the weapon picker). Only the
+  // unarmed strike stays in the Action tab, since it has no picker of its own.
+  const isUnarmedStrike = (item) => {
+    if (item.type !== "weapon") return false;
+    try {
+      const acts = item.system?.activities;
+      const all = acts ? (typeof acts.values === "function" ? [...acts.values()] : Object.values(acts)) : [];
+      return all.some((a) => a?.attack?.type?.classification === "unarmed");
+    } catch {
+      return false;
+    }
+  };
   const USE_ITEM_TYPES = ["consumable", "equipment", "tool", "loot"];
   const KIND_ORDER = { weapon: 1, feat: 2, consumable: 3, equipment: 4, tool: 5, loot: 6, standard: 7 };
   const USE_TAB = { id: "use", label: "Use", icon: "fa-hand", cls: "wpn-cm-usetab" };
@@ -1351,6 +1362,7 @@
         continue;
       }
       if (!OPTION_ITEM_TYPES.includes(item.type)) continue;
+      if (item.type === "weapon" && !isUnarmedStrike(item)) continue;
       const activations = itemActivations(item).filter((a) => FEATURE_SLOTS.includes(a.type));
       if (!activations.length || !itemAvailable(actor, item)) continue;
       for (const { type, activityId } of activations) {
