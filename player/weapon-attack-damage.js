@@ -154,6 +154,72 @@ function alwaysAvailableWeapon(item) {
   }
 }
 
+// Every character can make an Unarmed Strike (2024 rules, with proficiency).
+// Characters with an Unarmed Strike item use it; everyone else gets this
+// built-in stand-in: Strength to hit, 1 + Strength bludgeoning damage.
+// Monks (Martial Arts) use the better of Strength / Dexterity and a Martial
+// Arts die in place of the 1. The bonus-action Martial Arts strike (Flurry of
+// Blows) is a second stand-in so it can be picked and spent from the bonus slot.
+const UNARMED_ID = "unarmed-strike";
+const MARTIAL_ARTS_ID = "unarmed-strike:flurry";
+
+function hasMartialArts(actor) {
+  return !!actor?.items?.some?.((i) =>
+    (i.type === "feat" && /^martial arts$/i.test(i.name ?? ""))
+    || (i.type === "class" && /^monk$/i.test(i.name ?? "")));
+}
+
+function martialArtsDie(actor) {
+  const cls = actor?.items?.find?.((i) => i.type === "class" && /^monk$/i.test(i.name ?? ""));
+  const level = Number(cls?.system?.levels ?? actor?.system?.details?.level) || 1;
+  return level >= 17 ? "1d12" : level >= 11 ? "1d10" : level >= 5 ? "1d8" : "1d6";
+}
+
+function isUnarmedItem(item) {
+  if (item?.type !== "weapon") return false;
+  try {
+    const acts = item.system?.activities;
+    const all = acts ? (typeof acts.values === "function" ? [...acts.values()] : Object.values(acts)) : [];
+    return all.some((a) => a?.attack?.type?.classification === "unarmed");
+  } catch (err) {
+    return false;
+  }
+}
+
+function builtInUnarmed(actor, id = UNARMED_ID, name = "Unarmed Strike") {
+  const monk = hasMartialArts(actor);
+  const abilities = actor?.system?.abilities ?? {};
+  const ability = monk && (abilities.dex?.mod ?? 0) > (abilities.str?.mod ?? 0) ? "dex" : "str";
+  const damage = monk
+    ? `${martialArtsDie(actor)} + @abilities.${ability}.mod`
+    : "1 + @abilities.str.mod";
+  return {
+    id,
+    name,
+    img: "icons/skills/melee/unarmed-punch-fist.webp",
+    type: "weapon",
+    actor,
+    builtIn: true,
+    system: {
+      ability: monk ? ability : "",
+      damage: { parts: [[damage, "bludgeoning"]] },
+      range: { reach: 5, units: "ft" }
+    },
+    labels: {}
+  };
+}
+
+function unarmedFor(actor) {
+  return actor?.items?.find?.((i) => isUnarmedItem(i)) ?? builtInUnarmed(actor);
+}
+
+function weaponById(actor, id) {
+  if (!actor || !id) return null;
+  if (id === UNARMED_ID) return unarmedFor(actor);
+  if (id === MARTIAL_ARTS_ID) return builtInUnarmed(actor, MARTIAL_ARTS_ID, "Martial Arts Strike");
+  return actor.items?.get?.(id) ?? null;
+}
+
 function rollDataFor(item, activity) {
   try {
     return activity?.getRollData?.() ?? item.getRollData?.() ?? item.actor?.getRollData?.() ?? {};
@@ -1104,7 +1170,7 @@ async function handleDamageButton(btn) {
   }
 
   const actor = resolveActor(data.actorRef);
-  const weapon = actor?.items?.get(data.itemId);
+  const weapon = weaponById(actor, data.itemId);
   if (!actor || !weapon) {
     ui.notifications.error("That actor or weapon no longer exists.");
     return;
@@ -1290,7 +1356,7 @@ function closeDialogFor(el) {
 async function handleWeaponRow(btn) {
   if (btn.dataset.busy === "1") return;
   const actor = resolveActor(btn.dataset.actorRef);
-  const weapon = actor?.items?.get(btn.dataset.weaponId);
+  const weapon = weaponById(actor, btn.dataset.weaponId);
   if (!actor || !weapon) {
     return ui.notifications.error("That actor or weapon no longer exists.");
   }
@@ -1392,7 +1458,7 @@ if (!actor) {
 // slot the attack spends ({ slot }). Both are one-shot: cleared here so a
 // hotbar run inside the same 5 seconds does not repeat them.
 const presetSlot = cmHint?.slot ? String(cmHint.slot) : "";
-const presetWeapon = cmHint?.itemId ? actor.items.get(cmHint.itemId) ?? null : null;
+const presetWeapon = cmHint?.itemId ? weaponById(actor, cmHint.itemId) : null;
 if (cmHint) {
   delete cmHint.itemId;
   delete cmHint.slot;
@@ -1402,10 +1468,12 @@ if (presetWeapon?.type === "weapon") {
   return;
 }
 
-const isReady = (i) => i.system?.equipped === true || alwaysAvailableWeapon(i);
+const isReady = (i) => i.system?.equipped === true || alwaysAvailableWeapon(i) || i.builtIn === true;
 const weapons = actor.items
   .filter((i) => i.type === "weapon")
   .filter((i) => (CFG.onlyEquipped ? isReady(i) : true))
+  .concat(actor.items.some((i) => isUnarmedItem(i)) ? [] : [builtInUnarmed(actor)])
+  .concat(hasMartialArts(actor) ? [builtInUnarmed(actor, MARTIAL_ARTS_ID, "Martial Arts Strike")] : [])
   .sort((a, b) => {
     // Equipped weapons first, then alphabetical.
     const equipped = Number(isReady(b)) - Number(isReady(a));

@@ -9,8 +9,8 @@
       • Available panel: each Action / Bonus / Reaction box shows how many
         options are left, and the tabs below list them: features with uses
         left, the Unarmed Strike, plus standard actions (Dash, Dodge, ... ;
-        Cunning Action adds bonus Dash / Disengage / Hide; a melee weapon adds
-        Opportunity Attack). Other weapons are rolled from the Attack tile (the
+        Cunning Action adds bonus Dash / Disengage / Hide; Opportunity Attack is always
+        listed). Other weapons are rolled from the Attack tile (the
         weapon picker), which also lists the Unarmed Strike. The Use tab lists
         objects to use (consumables in stock, equipped gear, tools) with their
         cost. Spells are not listed: use the Cast tile (under Movement).
@@ -1163,6 +1163,11 @@
   const OPTION_ITEM_TYPES = ["weapon", "feat"];
   // Weapons are attacked from the Attack tile (the weapon picker). Only the
   // unarmed strike stays in the Action tab, since it has no picker of its own.
+  const UNARMED_ID = "unarmed-strike";     // the weapon macro's built-in Unarmed Strike
+  const MARTIAL_ARTS_ID = "unarmed-strike:flurry";  // the bonus-action Martial Arts strike
+  const hasMartialArts = (actor) => !!actor.items?.some?.((i) =>
+    (i.type === "feat" && /^martial arts$/i.test(i.name ?? ""))
+    || (i.type === "class" && /^monk$/i.test(i.name ?? "")));
   const isUnarmedStrike = (item) => {
     if (item.type !== "weapon") return false;
     try {
@@ -1312,22 +1317,13 @@
     }
   }
 
-  function hasMeleeWeapon(actor) {
-    return actor.items?.some?.((i) => {
-      if (i.type !== "weapon" || (i.system?.equipped === false && !alwaysAvailableWeapon(i))) return false;
-      const t = firstActivity(i)?.attack?.type?.value;
-      if (t) return t === "melee";
-      if (i.system?.actionType) return i.system.actionType === "mwak";
-      return !/R$/.test(String(i.system?.type?.value ?? i.system?.weaponType ?? ""));
-    });
-  }
-
   // Standard options everyone has. Cunning Action adds Dash / Disengage /
-  // Hide as bonus actions.
+  // Hide as bonus actions. Every character can make an Unarmed Strike, so
+  // Opportunity Attack is always offered.
   function standardOptions(actor) {
     const out = { action: [...(CFG.standardActions ?? [])], bonus: [], reaction: [] };
     if (hasItemNamed(actor, /cunning action/i)) out.bonus.push("Dash", "Disengage", "Hide");
-    if (hasMeleeWeapon(actor)) out.reaction.push("Opportunity Attack");
+    out.reaction.push("Opportunity Attack");
     return out;
   }
 
@@ -1380,6 +1376,34 @@
       }
     }
 
+    if (!actor.items?.some?.((i) => isUnarmedStrike(i))) {
+      groups.action.push({
+        key: `weapon:${UNARMED_ID}::`,
+        slot: "action",
+        kind: "weapon",
+        itemId: UNARMED_ID,
+        activityId: null,
+        name: "Unarmed Strike",
+        img: "icons/skills/melee/unarmed-punch-fist.webp",
+        tag: "Weapon",
+        level: 0
+      });
+    }
+
+    if (hasMartialArts(actor)) {
+      groups.bonus.push({
+        key: `weapon:${MARTIAL_ARTS_ID}::`,
+        slot: "bonus",
+        kind: "weapon",
+        itemId: MARTIAL_ARTS_ID,
+        activityId: null,
+        name: "Martial Arts Strike",
+        img: "icons/skills/melee/unarmed-punch-fist.webp",
+        tag: "Weapon",
+        level: 0
+      });
+    }
+
     for (const slot of [...FEATURE_SLOTS, USE_TAB.id]) {
       groups[slot].sort((a, b) =>
         (KIND_ORDER[a.kind] ?? 9) - (KIND_ORDER[b.kind] ?? 9)
@@ -1425,14 +1449,15 @@
       return takeStandard(entry, opt.slot, opt.name);
     }
 
-    const item = entry.actor.items?.get?.(opt.itemId);
-    if (!item) return ui.notifications.warn("That item no longer exists.");
-
     // Weapon attacks go through the weapon macro, preselected, so they get
     // its hit / damage / apply card. The macro stamps the slot on the card.
+    // The built-in Unarmed Strike has no item, so it is passed by its id.
     if (opt.kind === "weapon" && resolveMacro("attack")) {
-      return launch("attack", { itemId: item.id, slot: opt.slot });
+      return launch("attack", { itemId: opt.itemId, slot: opt.slot });
     }
+
+    const item = entry.actor.items?.get?.(opt.itemId);
+    if (!item) return ui.notifications.warn("That item no longer exists.");
 
     // launch() keeps its own busy flag, so only the direct use sets it here.
     busy = "option";
