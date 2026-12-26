@@ -8,14 +8,14 @@
        automatic reset when a combatant's turn begins.
       • Available panel: each Action / Bonus / Reaction box shows how many
         options are left, and the tabs below list them: features with uses
-        left, the Unarmed Strike, plus standard actions (Dash, Dodge, ... ;
+        left, plus standard actions (Dash, Dodge, ... ;
         Cunning Action adds bonus Dash / Disengage / Hide; Opportunity Attack is always
         listed). Other weapons are rolled from the Attack tile (the
         weapon picker), which also lists the Unarmed Strike. The Use tab lists
         objects to use (consumables in stock, equipped gear, tools) with their
         cost. Spells are not listed: use the Cast tile (under Movement).
-        Clicking the Unarmed Strike rolls it through the weapon macro (the same
-        card as the Attack tile). Click an option to use it.
+        Bonus-action Martial Arts strikes (monks) are listed under Bonus.
+        Click an option to use it.
      • Header: portrait, hit points (value / max, temp HP, bar, ±1 buttons;
        GM and owners only) and a button that opens the character sheet.
      • Target panel: this user's current targets, with distance from the
@@ -1154,30 +1154,16 @@
   /* ------------------------- available options ---------------------------- */
   // What the actor can do with each slot right now: its items (by the
   // activation type of each activity on 4.x+, of the item on 2.x / 3.x) plus
-  // the standard actions everyone has. Only usable things are listed:
-  // the Unarmed Strike (even when the system leaves it unequipped) and features
-  // with uses left. Other weapons go through the Attack tile's picker. Non-weapon objects (consumables in stock, equipped gear,
-  // tools) go to the separate Use tab. Spells are left out: the Cast tile
-  // covers them.
+  // the standard actions everyone has. Only usable things are listed: features
+  // with uses left. Weapons and the Unarmed Strike go through the Attack tile's
+  // picker. Non-weapon objects (consumables in stock, equipped gear, tools) go
+  // to the separate Use tab. Spells are left out: the Cast tile covers them.
 
-  const OPTION_ITEM_TYPES = ["weapon", "feat"];
-  // Weapons are attacked from the Attack tile (the weapon picker). Only the
-  // unarmed strike stays in the Action tab, since it has no picker of its own.
-  const UNARMED_ID = "unarmed-strike";     // the weapon macro's built-in Unarmed Strike
+  const OPTION_ITEM_TYPES = ["feat"];
   const MARTIAL_ARTS_ID = "unarmed-strike:flurry";  // the bonus-action Martial Arts strike
   const hasMartialArts = (actor) => !!actor.items?.some?.((i) =>
     (i.type === "feat" && /^martial arts$/i.test(i.name ?? ""))
     || (i.type === "class" && /^monk$/i.test(i.name ?? "")));
-  const isUnarmedStrike = (item) => {
-    if (item.type !== "weapon") return false;
-    try {
-      const acts = item.system?.activities;
-      const all = acts ? (typeof acts.values === "function" ? [...acts.values()] : Object.values(acts)) : [];
-      return all.some((a) => a?.attack?.type?.classification === "unarmed");
-    } catch {
-      return false;
-    }
-  };
   const USE_ITEM_TYPES = ["consumable", "equipment", "tool", "loot"];
   const KIND_ORDER = { weapon: 1, feat: 2, consumable: 3, equipment: 4, tool: 5, loot: 6, standard: 7 };
   const USE_TAB = { id: "use", label: "Use", icon: "fa-hand", cls: "wpn-cm-usetab" };
@@ -1270,8 +1256,7 @@
 
   function itemAvailable(actor, item) {
     const sys = item.system ?? {};
-    if ((item.type === "weapon" || item.type === "equipment")
-        && sys.equipped === false && !alwaysAvailableWeapon(item)) return false;
+    if (item.type === "equipment" && sys.equipped === false) return false;
 
     const qty = Number(sys.quantity);
     if (item.type === "consumable" && Number.isFinite(qty) && qty <= 0) return false;
@@ -1301,21 +1286,6 @@
   }
 
   const hasItemNamed = (actor, re) => actor.items?.some?.((i) => re.test(i.name ?? ""));
-
-  // dnd5e's own Unarmed Strike items (classes24, equipment24, actors24) are
-  // natural weapons with equipped: false. They are always available, so the
-  // equipped flag must not hide them.
-  function alwaysAvailableWeapon(item) {
-    if (item?.type !== "weapon") return false;
-    if (item.system?.type?.value === "natural") return true;
-    try {
-      const acts = item.system?.activities;
-      const all = acts ? (typeof acts.values === "function" ? [...acts.values()] : Object.values(acts)) : [];
-      return all.some((a) => a?.attack?.type?.classification === "unarmed");
-    } catch {
-      return false;
-    }
-  }
 
   // Standard options everyone has. Cunning Action adds Dash / Disengage /
   // Hide as bonus actions. Every character can make an Unarmed Strike, so
@@ -1358,7 +1328,6 @@
         continue;
       }
       if (!OPTION_ITEM_TYPES.includes(item.type)) continue;
-      if (item.type === "weapon" && !isUnarmedStrike(item)) continue;
       const activations = itemActivations(item).filter((a) => FEATURE_SLOTS.includes(a.type));
       if (!activations.length || !itemAvailable(actor, item)) continue;
       for (const { type, activityId } of activations) {
@@ -1374,20 +1343,6 @@
           level: Number(item.system?.level) || 0
         });
       }
-    }
-
-    if (!actor.items?.some?.((i) => isUnarmedStrike(i))) {
-      groups.action.push({
-        key: `weapon:${UNARMED_ID}::`,
-        slot: "action",
-        kind: "weapon",
-        itemId: UNARMED_ID,
-        activityId: null,
-        name: "Unarmed Strike",
-        img: "icons/skills/melee/unarmed-punch-fist.webp",
-        tag: "Weapon",
-        level: 0
-      });
     }
 
     if (hasMartialArts(actor)) {
