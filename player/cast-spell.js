@@ -16,6 +16,11 @@
 //     level it is cast at (regular or Pact Magic), and previews the area of
 //     effect, the save DC, the scaled damage or healing roll, the targets and
 //     the save outcome
+//   • While the Cast dialog is open for an area spell, a read-only overlay of
+//     the spell's template is shown on the map: move the pointer over the map
+//     to preview where it would land, creatures it would catch are outlined in
+//     gold and listed, and changing the activity or cast level updates the
+//     overlay. Nothing is placed or spent until Cast is confirmed
 //   • Casting an area spell (Fireball, Burning Hands, Lightning Bolt, ...)
 //     places the system's area template on the map first: the ghost area
 //     follows the cursor, tokens caught in it are outlined and listed, and
@@ -641,6 +646,179 @@
     }
   }
 
+  // Region shape for one dnd5e area template, built the same way as the
+  // system's TemplatePlacement so the overlay matches the area that will be
+  // placed when the spell is cast. `size` and `width` are in scene units.
+  function areaShapeData({ type, size, width }) {
+    const gridMultiplier = canvas.scene.grid.size / canvas.scene.grid.distance;
+    const px = (Number(size) || 0) * gridMultiplier;
+    const w = (Number(width) || 0) * gridMultiplier;
+    const data = { x: 0, y: 0, rotation: 0, type };
+    switch (type) {
+      case "circle": return { ...data, radius: px };
+      case "cone": return { ...data, angle: CONFIG.MeasuredTemplate?.defaults?.angle ?? 53.13, radius: px };
+      case "emanation": return {
+        base: {
+          ...data, width: 1, height: 1, type: "token",
+          shape: canvas.grid.isHexagonal ? CONST.TOKEN_SHAPES.ELLIPSE_1 : CONST.TOKEN_SHAPES.RECTANGLE_1
+        },
+        radius: px, type: "emanation"
+      };
+      case "ray":
+      case "line": return { ...data, length: px, width: w, type: "line" };
+      case "rect":
+      case "rectangle": return { ...data, width: px, height: px, type: "rectangle" };
+      case "ring": return { ...data, radius: px, outerWidth: w, innerWidth: 0 };
+      default: return null;
+    }
+  }
+
+  // Preview shape for the scaled activity's template, or null when it has no
+  // placeable area on this map. `key` identifies the shape so the overlay is
+  // only rebuilt when the activity or cast level changes the area.
+  function areaPreviewShape(activity) {
+    try {
+      const target = activity?.target?.template ?? {};
+      const templateShape = CONFIG.DND5E?.areaTargetTypes?.[target.type]?.template;
+      if (!templateShape) return null;
+      const convert = dnd5e.utils?.convertLength;
+      if (typeof convert !== "function") return null;
+      const toScene = (v) => (v === null || v === undefined || v === "") ? undefined
+        : convert(Number(v), target.units, { to: canvas.scene.grid.units, legacy: false }).value;
+      const shape = areaShapeData({
+        type: templateShape,
+        size: toScene(target.size),
+        width: toScene(target.width)
+      });
+      if (!shape) return null;
+      return { shape, attachToToken: shape.type === "emanation", key: JSON.stringify(shape) };
+    } catch (err) {
+      console.debug("cast-spell | could not build the area preview shape:", err);
+      return null;
+    }
+  }
+
+  // Read-only area overlay shown on the map while the Cast dialog is open.
+  // It uses Foundry's Region placement preview (the same ghost the system
+  // shows when placing the template) with confirm/skip disabled, so moving
+  // the pointer previews the area and clicking the map does nothing. update()
+  // rebuilds the overlay only when the area shape changes; stop() tears it
+  // down without creating a Region.
+  function createAreaOverlay() {
+    let marker = null;
+    let key = null;
+    let stopHint = null;
+    let restoreEdgePan = null;
+    let seq = 0;
+
+    // Foundry's Region placement pans the canvas when its pointermove runs
+    // near a screen edge. The preview starts with Foundry's emulated move at
+    // the last known map pointer position (which may be at an edge), and edge
+    // panning while picking options in the dialog is unwanted, so disable it
+    // for the lifetime of the overlay and restore it on stop.
+    function suppressEdgePan() {
+      try {
+        const hadOwn = Object.prototype.hasOwnProperty.call(canvas, "_onDragCanvasPan");
+        const previous = canvas._onDragCanvasPan;
+        canvas._onDragCanvasPan = () => {};
+        restoreEdgePan = () => {
+          if (hadOwn) canvas._onDragCanvasPan = previous;
+          else delete canvas._onDragCanvasPan;
+        };
+      } catch (err) {
+        console.debug("cast-spell | could not pause map edge panning for the preview:", err);
+      }
+    }
+
+    function restorePan() {
+      if (!restoreEdgePan) return;
+      const restore = restoreEdgePan;
+      restoreEdgePan = null;
+      try { restore(); } catch { /* ignore */ }
+    }
+
+    function stop() {
+      seq++;
+      key = null;
+      if (stopHint) {
+        try { stopHint(); } catch { /* ignore */ }
+        stopHint = null;
+      }
+      const ctx = canvas?.regions?._placementContext;
+      const same = marker && ctx?.preview?.document?.flags?.["wpn-macro"]?.castPreview === marker;
+      if (same) {
+        try { canvas.regions._cancelPlacement(); } catch (err) { console.debug("cast-spell | could not stop the area preview:", err); }
+      }
+      marker = null;
+      restorePan();
+    }
+
+    function update(activity) {
+      const shapeInfo = activity ? areaPreviewShape(activity) : null;
+      const wantKey = shapeInfo ? shapeInfo.key : null;
+      if (wantKey === key) return !!wantKey;
+      stop();
+      if (!shapeInfo || !canPlaceArea() || typeof canvas?.regions?.placeRegions !== "function") return false;
+      const id = foundry.utils.randomID(12);
+      const mySeq = ++seq;
+      marker = id;
+      key = wantKey;
+      const regionData = {
+        name: activity.item?.name ?? activity.name ?? "Area",
+        color: game.user.color,
+        shapes: [shapeInfo.shape],
+        displayMeasurements: true,
+        highlightMode: "coverage",
+        levels: [canvas.level.id],
+        restriction: { enabled: true, type: "move" },
+        flags: {
+          core: { MeasuredTemplate: true },
+          "wpn-macro": { castPreview: id }
+        }
+      };
+      try {
+        suppressEdgePan();
+        stopHint = startAreaPreview(activity, { preview: true });
+        Promise.resolve(canvas.regions.placeRegions([regionData], {
+          create: false,
+          attachToToken: shapeInfo.attachToToken,
+          allowRotation: true,
+          // A click on the map must not confirm (or spend) anything while
+          // choosing options in the dialog.
+          preConfirm: () => false,
+          preSkip: () => false,
+          onRotate: ({ shape }) => {
+            if (shape.type === "rectangle" && dnd5e.settings?.gridAlignedSquareTemplates) return false;
+          }
+        })).catch((err) => {
+          console.debug("cast-spell | area preview stopped:", err);
+        }).finally(() => {
+          // Placement was ended outside stop() (for example Esc or another
+          // placement taking over): drop our hint so no outline is left behind.
+          if (seq === mySeq && marker === id) {
+            marker = null;
+            key = null;
+            if (stopHint) {
+              try { stopHint(); } catch { /* ignore */ }
+              stopHint = null;
+            }
+            restorePan();
+          }
+        });
+      } catch (err) {
+        console.debug("cast-spell | could not start the area preview:", err);
+        marker = null;
+        key = null;
+        if (stopHint) { try { stopHint(); } catch { /* ignore */ } stopHint = null; }
+        restorePan();
+        return false;
+      }
+      return true;
+    }
+
+    return { update, stop, get active() { return !!marker; } };
+  }
+
   // A hidden token must not be auto-targeted (or revealed) for a player who
   // cannot see it. The placeable's visibility covers hidden tokens and vision.
   function isTokenVisibleToUser(tokenDoc) {
@@ -1019,9 +1197,9 @@
     const icon = `<i class="fa-solid fa-crosshairs" aria-hidden="true"></i>`;
     if (placeArea) {
       if (!list.length) {
-        return `${icon}<span class="wpn-cast-targets-none">Area spell: after Cast you place the template on the map. Every creature caught inside becomes a target.</span>`;
+        return `${icon}<span class="wpn-cast-targets-none">Area spell: move the pointer over the map to preview the area and the creatures it would catch (outlined in gold). After Cast you place the template; every creature caught inside becomes a target.</span>`;
       }
-      return `${icon}<span>Area spell: after Cast you place the template on the map; the creatures caught inside become the targets (currently targeted: <strong>${esc(shown.join(", "))}${more}</strong>).</span>`;
+      return `${icon}<span>Area spell: move the pointer over the map to preview the area; after Cast you place the template and the creatures caught inside become the targets (currently targeted: <strong>${esc(shown.join(", "))}${more}</strong>).</span>`;
     }
     if (list.length) {
       return `${icon}<span>Targets (${list.length}): <strong>${esc(shown.join(", "))}${more}</strong></span>`;
@@ -1031,7 +1209,7 @@
 
   function castHintText(placeArea) {
     return placeArea
-      ? "You place the area on the map after Cast; the spell slot is spent when you confirm it."
+      ? "Move the pointer over the map to preview the area. You place it after Cast; the spell slot is spent when you confirm it."
       : "The spell slot is spent when you click Cast.";
   }
 
@@ -1061,7 +1239,7 @@
 
     if (area) {
       const note = placeArea
-        ? "Place it on the map after Cast; creatures caught inside become the targets."
+        ? "Preview it on the map now by moving the pointer; after Cast, place it — creatures caught inside become the targets."
         : direct
           ? templatePlacementApi()
             ? "No map available to place it on; the cast uses your selected targets."
@@ -1140,6 +1318,7 @@
       optionsHtml,
       showLevel,
       placeArea,
+      previewAreaActivity: placeArea ? scaled : null,
       targetsHtml: targetsHtmlFor(targets, placeArea),
       hint: castHintText(placeArea)
     };
@@ -1175,6 +1354,8 @@
     if (levelField) levelField.hidden = !view.showLevel;
     if (targetsEl) targetsEl.innerHTML = view.targetsHtml;
     if (hintEl) hintEl.textContent = view.hint;
+    // Refresh the read-only map overlay for the newly chosen activity/level.
+    state.overlay?.update(view.previewAreaActivity);
   }
 
   function openCastDialog(content, title) {
@@ -1306,7 +1487,12 @@
         </p>
       </div>`;
 
-    game.__wpnCastState = { spell: sp, acts, slotInfo, spellLevel, targets };
+    // Read-only area overlay on the map while the dialog is open (no-op for
+    // spells without an area or when this client cannot place templates).
+    const overlay = createAreaOverlay();
+    overlay.update(view.previewAreaActivity);
+
+    game.__wpnCastState = { spell: sp, acts, slotInfo, spellLevel, targets, overlay };
     game.__wpnCastChanged = refreshCastDialog;
     try {
       const result = await openCastDialog(content, "Cast " + sp.name);
@@ -1315,6 +1501,9 @@
       return result && typeof result === "object" ? result : null;
     } finally {
       delete game.__wpnCastChanged;
+      // Tear down the overlay before casting starts (the real placement then
+      // opens its own template placement) or before the dialog is dismissed.
+      overlay.stop();
       game.__wpnCastState = null;
     }
   }
@@ -1443,8 +1632,10 @@
   /* --------------------------- area placement ----------------------------- */
 
   // Floating "who is caught" hint and token outlines shown while the player
-  // moves the template preview over the map. Stops when stop() is called.
-  function startAreaPreview(activity) {
+  // moves the template preview over the map. With `preview` the hint describes
+  // the read-only overlay shown in the Cast dialog instead of placement. Stops
+  // when stop() is called.
+  function startAreaPreview(activity, { preview = false } = {}) {
     const area = areaInfo(activity);
     const title = activity?.item?.name || activity?.name || "";
     let tip = null;
@@ -1511,7 +1702,7 @@
 
       if (!tip) {
         tip = document.createElement("div");
-        tip.className = "wpn-area-hint";
+        tip.className = preview ? "wpn-area-hint wpn-area-hint-preview" : "wpn-area-hint";
         tip.hidden = true;
         document.body.appendChild(tip);
       }
@@ -1524,10 +1715,18 @@
       const counts = new Map();
       for (const tokenDoc of caught) counts.set(tokenDoc.name, (counts.get(tokenDoc.name) ?? 0) + 1);
       const list = Array.from(counts.entries()).map(([n, c]) => (c > 1 ? `${n} ×${c}` : n)).join(", ");
+      const caughtLabel = preview ? "Would catch:" : "Caught:";
+      const noneLabel = preview ? "Would catch no creatures" : "No creatures caught";
+      const foot = preview
+        ? "Area preview · nothing is placed yet"
+        : "Left-click to place · Right-click to cancel";
       tip.innerHTML = `<div class="wpn-area-hint-title">${esc(title)}${area ? ` <span>· ${esc(area.text)}</span>` : ""}</div>`
-        + `<div class="wpn-area-hint-list">${caught.length ? `Caught: <strong>${esc(list)}</strong>` : "No creatures caught"}</div>`
-        + `<div class="wpn-area-hint-foot">Left-click to place · Right-click to cancel</div>`;
-      tip.hidden = false;
+        + `<div class="wpn-area-hint-list">${caught.length ? `${caughtLabel} <strong>${esc(list)}</strong>` : noneLabel}</div>`
+        + `<div class="wpn-area-hint-foot">${esc(foot)}</div>`;
+      // In preview mode the dialog is also under the pointer: only float the
+      // hint while the pointer is actually over the map.
+      const overCanvas = !preview || lastEvent?.target instanceof HTMLCanvasElement;
+      tip.hidden = !overCanvas;
     }
 
     function schedule() {

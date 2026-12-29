@@ -8,9 +8,12 @@
       With a target, rows are marked by range: green = no disadvantage, amber =
       disadvantage (long range, or a hostile within 5 ft for ranged attacks),
       dimmed red = out of reach / range.
-   3. Clicking a weapon rolls d20 + to-hit (the system's own attack formula, so
-      dice bonuses such as Bless count), compares to the targeted token's AC,
-      and posts a chat card.
+   3. On dnd5e 6.x, clicking a weapon opens the system's own Attack Roll dialog
+      (the same modal attack spells use): Advantage / Normal / Disadvantage,
+      Situational Bonus, Attack Mode and Roll Mode. The system rolls the d20 +
+      to-hit (so dice bonuses such as Bless count), compares to the targeted
+      token's AC, and this macro posts its chat card. Older systems fall back to
+      a plain d20 + to-hit roll.
    4. On a hit (or crit) the card shows a "Roll Damage" button. Only an owner of
       the attacker can use it, and only once per attack.
    5. Clicking it rolls damage, posts it, and applies it to the target
@@ -69,6 +72,13 @@ const signed = (n) => `${n >= 0 ? "+" : "-"}${Math.abs(n)}`;
 
 const titleCase = (s) =>
   String(s ?? "").replace(/\b\w/g, (c) => c.toUpperCase());
+
+// Attack roll modes shown on cards: "" = normal, "adv" = advantage,
+// "dis" = disadvantage. The mode comes from the system's Attack Roll dialog.
+const rollModeLabel = (mode) => {
+  const m = mode === "adv" || mode === "dis" ? mode : "";
+  return m === "adv" ? "Advantage" : m === "dis" ? "Disadvantage" : "Normal";
+};
 
 const FOUNDRY_GEN = Number(game.release?.generation ?? 11) || 11;
 const SYS_VERSION = String(game.system?.version ?? "0");
@@ -455,24 +465,37 @@ const doubleDice = (formula) =>
 
 /* ------------------------------ chat ------------------------------------- */
 
-function chatData(base) {
+const LEGACY_ROLL_MODES = {
+  public: "publicroll", publicroll: "publicroll",
+  gm: "gmroll", gmroll: "gmroll",
+  blind: "blindroll", blindroll: "blindroll",
+  self: "selfroll", selfroll: "selfroll"
+};
+
+// mode: a message visibility mode from the system's Roll Mode selector
+// ("public", "gm", "blind", "self"). Empty uses the user's current setting.
+function chatData(base, mode = "") {
   // v14 replaced roll modes with message visibility modes: applyMode applies
-  // the user's current mode itself. v11-v13 use applyRollMode(base, "core.rollMode").
-  if (typeof ChatMessage.applyMode === "function") return ChatMessage.applyMode(base);
-  if (typeof ChatMessage.applyRollMode !== "function") return base;
-  let mode = "publicroll";
-  try {
-    mode = game.settings.get("core", "rollMode") || "publicroll";
-  } catch {
-    /* setting renamed or missing: post publicly */
+  // the chosen mode (or the user's current one) itself. v11-v13 use legacy modes.
+  if (typeof ChatMessage.applyMode === "function") {
+    return mode ? ChatMessage.applyMode(base, mode) : ChatMessage.applyMode(base);
   }
-  return ChatMessage.applyRollMode(base, mode);
+  if (typeof ChatMessage.applyRollMode !== "function") return base;
+  let chosen = mode;
+  if (!chosen) {
+    try {
+      chosen = game.settings.get("core", "rollMode") || "publicroll";
+    } catch {
+      /* setting renamed or missing: post publicly */
+    }
+  }
+  return ChatMessage.applyRollMode(base, LEGACY_ROLL_MODES[chosen] ?? "publicroll");
 }
 
 // v11 only treats messages as rolls (roll-mode privacy, Dice So Nice detection)
 // when they carry the ROLL type; v12+ infers it from `rolls`.
-function messageData(base) {
-  const data = chatData(base);
+function messageData(base, mode = "") {
+  const data = chatData(base, mode);
   const ROLL = CONST.CHAT_MESSAGE_TYPES?.ROLL;
   if (FOUNDRY_GEN < 12 && data.rolls?.length && ROLL !== undefined) data.type = ROLL;
   return data;
@@ -542,6 +565,8 @@ const ST = {
   }),
   nowrap: css({ "white-space": "nowrap" }),
   die: css({ "white-space": "nowrap", padding: "0 5px", "border-radius": "3px", background: "rgba(0, 0, 0, .07)" }),
+  dieKept: css({ "font-weight": "700" }),
+  dieDropped: css({ opacity: ".5", "text-decoration": "line-through" }),
   damageTotal: (accent) => css({
     "margin-top": "6px", "font-size": "1.75em", "font-weight": "700", "line-height": "1",
     color: accent, "font-variant-numeric": "tabular-nums"
@@ -986,6 +1011,35 @@ function summarizeRangeVerdicts(range, entries) {
   return { state: worst, text, tip };
 }
 
+// Kept d20 result plus every rolled d20 with its kept/dropped state, so
+// advantage / disadvantage cards can show both dice and use the kept one for
+// crits, fumbles and the total.
+function d20Result(roll) {
+  const die = roll.dice?.[0];
+  const dice = (die?.results ?? []).map((r) => ({
+    result: Number(r.result) || 0,
+    kept: r.active !== false && r.discarded !== true
+  }));
+  const kept = dice.find((d) => d.kept) ?? dice[0] ?? null;
+  return { d20: kept ? kept.result : Number(die?.total) || 0, dice };
+}
+
+function attackDiceHtml(result) {
+  const mode = result.mode === "adv" || result.mode === "dis" ? result.mode : "";
+  const dice = Array.isArray(result.dice) ? result.dice : [];
+  if (mode && dice.length > 1) {
+    const kept = dice.filter((d) => d.kept).map((d) => d.result).join(", ");
+    const dropped = dice.filter((d) => !d.kept).map((d) => d.result).join(", ");
+    const label = mode === "adv" ? "Adv" : "Dis";
+    const tip = `${rollModeLabel(mode)}: kept ${kept}, dropped ${dropped}`;
+    const values = dice
+      .map((d) => `<span style="${d.kept ? ST.dieKept : ST.dieDropped}">${d.result}</span>`)
+      .join(" / ");
+    return `<span class="wpn-die wpn-die-mode" style="${ST.die}" title="${esc(tip)}" aria-label="${esc(tip)}">${label} d20 ${values}</span>`;
+  }
+  return `<span class="wpn-die" style="${ST.die}">d20 ${result.d20}</span>`;
+}
+
 async function buildAttackRoll(weapon) {
   const { parts, data } = attackParts(weapon);
   try {
@@ -997,11 +1051,55 @@ async function buildAttackRoll(weapon) {
   }
 }
 
-// One attack roll against one target (or no target: unresolved).
-async function resolveAttack(weapon, target) {
-  const roll = await buildAttackRoll(weapon);
-  const die = roll.dice?.[0];
-  const d20 = die?.results?.find((r) => r.active !== false)?.result ?? die?.total ?? 0;
+// dnd5e 6.x: let the system configure the attack roll with its own Attack Roll
+// dialog (advantage/normal/disadvantage, situational bonus, attack mode, roll
+// mode), exactly like attack spells do. `false` means the system cannot show
+// the dialog (older dnd5e or a built-in stand-in weapon) so the caller falls
+// back to a plain d20 roll. `null` means the user cancelled.
+async function prepareAttackRoll(weapon) {
+  const activity = attackActivity(weapon);
+  if (typeof activity?.rollAttack !== "function") return false;
+  if (typeof CONFIG.Dice?.D20Roll?.buildConfigure !== "function") return false;
+
+  // The dialog writes its selected Roll Mode into the message config passed to
+  // the preRollAttack hook. Capture it so the card uses the same visibility.
+  let messageConfig = null;
+  const hookId = Hooks.on("dnd5e.preRollAttack", (config, dialog, message) => {
+    messageConfig = message;
+  });
+  let rolls;
+  try {
+    rolls = await activity.rollAttack({}, {}, { create: false });
+  } finally {
+    Hooks.off("dnd5e.preRollAttack", hookId);
+  }
+  if (!rolls?.length) return null; // cancelled or prevented by a hook
+  return { template: rolls[0], chatMode: messageConfig?.rollMode || "" };
+}
+
+// One independent roll per target from the configured template. The system
+// already evaluated the first roll inside rollAttack(); later targets re-roll a
+// clone with the same formula and options (advantage mode, situational bonus).
+async function rollForTarget(prepared, index) {
+  if (!prepared) return null;
+  if (index === 0) return prepared.template;
+  const roll = prepared.template.clone();
+  await roll.evaluate();
+  return roll;
+}
+
+function rollModeOf(roll) {
+  if (roll?.hasAdvantage) return "adv";
+  if (roll?.hasDisadvantage) return "dis";
+  return "";
+}
+
+// One attack roll against one target (or no target: unresolved). `roll` is the
+// system-configured roll when the Attack Roll dialog was used.
+async function resolveAttack(weapon, target, roll = null) {
+  roll ??= await buildAttackRoll(weapon);
+  const mode = rollModeOf(roll);
+  const { d20, dice } = d20Result(roll);
   const total = roll.total;
   const bonus = total - d20;
   const threshold = critThreshold(weapon);
@@ -1022,26 +1120,31 @@ async function resolveAttack(weapon, target) {
   // No AC means "unresolved": keep the card neutral instead of claiming a hit,
   // but a natural 20 / natural 1 is decided regardless of the target.
   const state = crit ? "wpn-crit" : fumble ? "wpn-miss" : !hasAC ? "" : hit ? "wpn-hit" : "wpn-miss";
-  return { roll, d20, total, bonus, hasAC, ac, crit, fumble, hit, verdict, state };
+  return { roll, mode, dice, d20, total, bonus, hasAC, ac, crit, fumble, hit, verdict, state };
 }
 
 // opts.slot: the action-economy slot this attack spends when it is not the
 // weapon's own ("reaction" for an opportunity attack). Stamped on the card as
 // flags.world.cmSlot for Combat master.
-async function rollAttack(actor, weapon, opts = {}, target = targetInfo()) {
+async function rollAttack(actor, weapon, opts = {}, target = targetInfo(), prepared = null) {
   const targetToken = target?.token ?? null;
   if (CFG.requireTarget && !targetToken) {
     return ui.notifications.warn("Target a token before attacking.");
   }
 
-  const { roll, d20, total, bonus, hasAC, ac, crit, hit, verdict, state } = await resolveAttack(weapon, target);
+  const roll = await rollForTarget(prepared, 0);
+  const result = await resolveAttack(weapon, target, roll);
+  const { d20, total, bonus, hasAC, ac, crit, hit, verdict, state } = result;
+  const mode = result.mode;
+  const chatMode = prepared?.chatMode ?? "";
   const accent = accentFor(state);
   const targetUuid = target?.uuid ?? "";
 
   const targetName = targetToken ? esc(targetToken.name) : "";
+  const modeSuffix = mode ? ` &middot; ${rollModeLabel(mode)}` : "";
   const subtitle = targetName
-    ? `${esc(actor.name)} &rarr; ${targetName}`
-    : esc(actor.name);
+    ? `${esc(actor.name)} &rarr; ${targetName}${modeSuffix}`
+    : `${esc(actor.name)}${modeSuffix}`;
 
   const content = `
     <div class="wpn-card ${state}" style="${ST.card(accent)}">
@@ -1049,8 +1152,8 @@ async function rollAttack(actor, weapon, opts = {}, target = targetInfo()) {
       <div class="wpn-attack" style="${ST.attack}">
         <div class="wpn-total" style="${ST.total(accent)}">${total}</div>
         <div class="wpn-breakdown" style="${ST.breakdown}">
-          <span class="wpn-die" style="${ST.die}">d20 ${d20}</span>
-          <span style="${ST.nowrap}" title="${esc(roll.formula)}">${signed(bonus)}</span>
+          ${attackDiceHtml(result)}
+          <span style="${ST.nowrap}" title="${esc(result.roll.formula)}">${signed(bonus)}</span>
           ${hasAC && CFG.showTargetAC ? `<span class="wpn-sub" style="${ST.sub}; ${ST.nowrap}">vs AC ${ac}</span>` : ""}
         </div>
       </div>
@@ -1062,11 +1165,12 @@ async function rollAttack(actor, weapon, opts = {}, target = targetInfo()) {
     </div>`;
 
   const speaker = speakerFor(actor);
-  const animated = await animateAll([roll], chatData({}), speaker);
+  const rollObj = result.roll;
+  const animated = await animateAll([rollObj], chatData({}, chatMode), speaker);
   await ChatMessage.create(messageData({
     speaker,
     content,
-    rolls: [roll],
+    rolls: [rollObj],
     flags: flagsFor({
       "wpn-macro": {
         kind: "attack",
@@ -1074,11 +1178,12 @@ async function rollAttack(actor, weapon, opts = {}, target = targetInfo()) {
         itemId: weapon.id,
         targetUuid,
         crit,
-        hit
+        hit,
+        ...(mode ? { rollMode: mode } : {})
       },
       ...(opts.slot ? { world: { cmSlot: String(opts.slot) } } : {})
     }, animated)
-  }));
+  }, chatMode));
 }
 
 /* --------------------------- multi-target attack -------------------------- */
@@ -1099,7 +1204,7 @@ function multiAttackRowHtml(result, target) {
         <span class="wpn-mt-rowmain" style="${ST.attackRowMain}">
           <span class="wpn-mt-rowname" style="${ST.attackRowName}" title="${name}">${name}</span>
           <span class="wpn-mt-rowdetail" style="${ST.attackRowDetail}">
-            <span class="wpn-die" style="${ST.die}">d20 ${result.d20}</span>
+            ${attackDiceHtml(result)}
             <span style="${ST.nowrap}" title="${esc(result.roll.formula)}">${signed(result.bonus)}</span>
             ${acText}
           </span>
@@ -1111,14 +1216,18 @@ function multiAttackRowHtml(result, target) {
 
 // Several targets: roll one independent attack against each, one card. Every
 // hit target gets its own damage roll when Roll Damage is clicked.
-async function rollMultiAttack(actor, weapon, targets, opts = {}) {
+async function rollMultiAttack(actor, weapon, targets, opts = {}, prepared = null) {
   if (CFG.requireTarget && !targets.length) {
     return ui.notifications.warn("Target a token before attacking.");
   }
 
   const results = [];
-  for (const target of targets) results.push(await resolveAttack(weapon, target));
-
+  for (const [index, target] of targets.entries()) {
+    const roll = await rollForTarget(prepared, index);
+    results.push(await resolveAttack(weapon, target, roll));
+  }
+  const mode = results[0]?.mode ?? "";
+  const chatMode = prepared?.chatMode ?? "";
   const hits = results.filter((r) => r.hit);
   const crits = results.filter((r) => r.crit);
   const misses = results.filter((r) => r.state === "wpn-miss");
@@ -1150,7 +1259,7 @@ async function rollMultiAttack(actor, weapon, targets, opts = {}) {
     <div class="wpn-card wpn-multi" style="${ST.card(accent)}">
       ${cardHead(
         weapon,
-        `${esc(actor.name)} &rarr; ${results.length} targets`,
+        `${esc(actor.name)} &rarr; ${results.length} targets${mode ? ` &middot; ${rollModeLabel(mode)}` : ""}`,
         `<span class="wpn-pill" style="${ST.pill(accent, summaryState !== "")}">${summary}</span>`
       )}
       <div class="wpn-rows" style="${ST.rows}">
@@ -1164,17 +1273,19 @@ async function rollMultiAttack(actor, weapon, targets, opts = {}) {
     </div>`;
 
   const speaker = speakerFor(actor);
-  const animated = await animateAll(results.map((r) => r.roll), chatData({}), speaker);
+  const rolls = results.map((r) => r.roll);
+  const animated = await animateAll(rolls, chatData({}, chatMode), speaker);
   await ChatMessage.create(messageData({
     speaker,
     content,
-    rolls: results.map((r) => r.roll),
+    rolls,
     flags: flagsFor({
       "wpn-macro": {
         kind: "attack",
         actorRef: actorRef(actor),
         itemId: weapon.id,
         multi: true,
+        ...(mode ? { rollMode: mode } : {}),
         targets: results.map((r, i) => ({
           targetUuid: targets[i]?.uuid ?? "",
           hit: r.hit,
@@ -1183,12 +1294,17 @@ async function rollMultiAttack(actor, weapon, targets, opts = {}) {
       },
       ...(opts.slot ? { world: { cmSlot: String(opts.slot) } } : {})
     }, animated)
-  }));
+  }, chatMode));
 }
 
 async function rollAttacks(actor, weapon, targets, opts = {}) {
-  if (targets.length > 1) return rollMultiAttack(actor, weapon, targets, opts);
-  return rollAttack(actor, weapon, opts, targets[0] ?? null);
+  // Show the system's Attack Roll dialog once per attack, then use its
+  // configured roll for every target (or the plain fallback roll).
+  const prepared = await prepareAttackRoll(weapon);
+  if (prepared === null) return; // cancelled
+  const configured = prepared || null;
+  if (targets.length > 1) return rollMultiAttack(actor, weapon, targets, opts, configured);
+  return rollAttack(actor, weapon, opts, targets[0] ?? null, configured);
 }
 
 /* -------------------------- damage + apply ------------------------------- */

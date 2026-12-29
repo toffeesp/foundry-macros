@@ -101,9 +101,12 @@ macro applies a flat total.
 2. Target one or more enemies (right-click → *Target*, or Combat master's
    **Hostiles** / **Pick multiple** buttons).
 3. Launch the macro → a dialog lists the weapons with To Hit / Damage.
-4. Click a weapon (or press Enter on a focused row) → the attack rolls against
-   every targeted token, compares each roll to that target's AC, and posts a
-   card (one card even with several targets).
+4. Click a weapon (or press Enter on a focused row) → the system's own
+   **Attack Roll** dialog opens (the same modal attack spells use):
+   **Advantage / Normal / Disadvantage**, *Situational Bonus*, attack mode and
+   *Roll Mode*. Confirm it → the attack rolls against every targeted token,
+   compares each roll to that target's AC, and posts a card (one card even with
+   several targets).
 5. On a hit, click **Roll Damage** → damage is rolled and applied to the
    target; with several targets, each hit target gets its own damage roll.
 
@@ -119,6 +122,27 @@ macro applies a flat total.
 - Criticals use the system's crit threshold (e.g. Champion 19) and its extra crit
   damage. Plain dice double (`1d8+3` → `2d8+3`); dice with modifiers are rolled
   twice. A nat 20 always hits, a nat 1 always misses.
+- **Attack Roll dialog.** On dnd5e 6.x clicking a weapon calls the weapon
+  activity's own `rollAttack()` with its chat message creation disabled, which
+  opens the system's **Attack Roll** modal (the same one attack spells and the
+  sheet use). It has **Advantage / Normal / Disadvantage**, *Situational
+  Bonus*, attack mode (one-handed / two-handed / thrown where relevant), and
+  *Roll Mode*. The system builds and rolls `D20Roll` (so advantage is
+  `2d20adv` / disadvantage `2d20dis`, situational dice and system hooks apply);
+  the macro posts its usual card instead of the system's. Cancelling the
+  dialog posts nothing. The chosen *Roll Mode* (public, GM, blind, self) is
+  applied to the macro's card. Attack-mode flags, ammo use and `d20` hooks are
+  handled by the system call. On older dnd5e versions where `rollAttack` or
+  `D20Roll.buildConfigure` is unavailable (and for the built-in stand-in
+  Unarmed Strike), the macro falls back to its plain `1d20 + to-hit` roll.
+- **Advantage / Disadvantage display.** The kept d20 decides the total,
+  hit/miss, critical and fumble; the other d20 is dropped. Cards show the mode
+  in the subtitle (`· Advantage` / `· Disadvantage`) and all rolled d20s in the
+  die chip, with the dropped die struck through and a tooltip saying which was
+  kept. With several targets the dialog is shown once; every target gets an
+  independent roll using the same configured formula and options (advantage
+  mode, situational bonus), and the card lists each target's own d20 and
+  mode.
 - **Multiple targets.** With several tokens targeted, clicking a weapon makes one
   independent attack roll (`1d20` each) against every target: one card lists each
   target's d20, total, hit/miss/crit and the card's header sums them
@@ -183,10 +207,12 @@ steps as Combat master's target panel).
 With a target, the picker shows the distance and marks each weapon:
 
 - **Green — In reach / In range**: melee reach, or normal range for ranged and
-  thrown weapons. No disadvantage.
+  thrown weapons. No range disadvantage.
 - **Amber — Disadvantage**: long range, or a ranged/thrown attack while a hostile,
   non-incapacitated creature is within 5 ft (the target, or any visible token
-  of the opposite disposition).
+  of the opposite disposition). The range tag is a reminder only; choose
+  **Disadvantage** in the system *Attack Roll* dialog to actually roll with
+  disadvantage.
 - **Dimmed red — Out of range**: beyond reach and long range. Still clickable.
 
 With several targets the header shows `Targets (N)` and one chip per target
@@ -701,6 +727,19 @@ system (4.x+, including the 2024 PHB spells).
     so instead of silently rolling the base formula.
   - **Targets** currently targeted by the user. For an area spell the dialog
     says that the template placed after Cast sets the targets instead.
+  - **Map area preview.** While the dialog is open for an area spell, a
+    read-only overlay of the spell's area is shown on the map (Foundry's Region
+    placement preview, clipped against walls). Move the pointer over the map to
+    move it: creatures it would catch are outlined in gold and listed next to
+    the pointer (`Would catch: …`). Nothing is placed or spent while choosing
+    options: clicking the map does not confirm the overlay, and the hint hides
+    while the pointer is over the dialog. Changing **Activity** or **Cast at
+    level** updates the overlay for the new area, or removes it when that
+    activity has no area. Cancelling or closing the dialog removes the overlay
+    without creating a Region. Map edge panning is paused while the preview is
+    shown. Spells without an area, or maps where this client cannot place
+    templates (no scene, older dnd5e without `TemplatePlacement`, or no Create
+    Region permission), show no overlay.
   - **Roll saving throws** and **Roll damage** checkboxes for save spells. For
     an area spell the save option reads `Roll … saving throws for each creature
     caught in the area` and is enabled even when nothing is targeted.
