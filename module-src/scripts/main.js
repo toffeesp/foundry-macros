@@ -17,7 +17,8 @@ import { BUNDLE_HASH, MACROS } from "./manifest.js";
 
 const MODULE_ID = "foundry-macros";
 const INSTALLED_KEY = "installedBundle";
-const FOLDER_NAME = "Foundry Macros";
+const FOLDER_TYPE = "Macro";
+const LEGACY_FOLDER_NAMES = new Set(["Foundry Macros", "Combat master"]);
 const ATTACK_ARM_KEY = "__wpnArmOnly";
 
 let armPromise = null;
@@ -69,6 +70,10 @@ async function loadBundle() {
 }
 
 const macros = () => game.macros?.contents ?? Array.from(game.macros ?? []);
+const allFolders = () => game.folders?.contents ?? Array.from(game.folders ?? []);
+const folderIdOf = (ref) => (typeof ref === "string" ? ref : ref?.id ?? null);
+const macroFolderId = (macro) => folderIdOf(macro?.folder);
+const parentFolderId = (folder) => folderIdOf(folder?.folder);
 
 // The Roll Damage / GM Apply buttons on Weapon Attack cards use delegated
 // handlers that weapon-attack-damage.js normally installs when it is run. Run
@@ -239,14 +244,48 @@ async function ask(plan) {
 
 /* ------------------------------- install ------------------------------- */
 
-async function macroFolder() {
-  const existing = game.folders?.find?.((f) => f.type === "Macro" && f.name === FOLDER_NAME);
+function findMacroFolder(name) {
+  return allFolders().find((f) =>
+    f.type === FOLDER_TYPE && f.name === name && parentFolderId(f) === null
+  ) ?? null;
+}
+
+async function ensureMacroFolder(name) {
+  const existing = findMacroFolder(name);
   if (existing) return existing;
   try {
-    return await Folder.create({ name: FOLDER_NAME, type: "Macro" });
+    return await Folder.create({ name, type: FOLDER_TYPE });
   } catch (err) {
-    console.warn(`${MODULE_ID} | folder not created:`, err);
+    console.warn(`${MODULE_ID} | folder "${name}" not created:`, err);
     return null;
+  }
+}
+
+async function resolveFolders(plan) {
+  const folders = new Map();
+  for (const { entry } of plan) {
+    if (folders.has(entry.folder)) continue;
+    folders.set(entry.folder, await ensureMacroFolder(entry.folder));
+  }
+  return folders;
+}
+
+// After moving bundled macros out of an old default folder, delete that folder
+// if the installer created it and nothing else is left in it.
+async function removeVacatedLegacyFolders(folderIds, done) {
+  for (const id of folderIds) {
+    const folder = allFolders().find((f) => f.id === id) ?? game.folders?.get?.(id);
+    if (!folder || folder.type !== FOLDER_TYPE) continue;
+    if (parentFolderId(folder) !== null) continue;
+    if (!LEGACY_FOLDER_NAMES.has(folder.name)) continue;
+    if (macros().some((m) => macroFolderId(m) === folder.id)) continue;
+    if (allFolders().some((f) => parentFolderId(f) === folder.id)) continue;
+    try {
+      await folder.delete();
+      done.removedFolders.push(folder.name);
+    } catch (err) {
+      console.warn(`${MODULE_ID} | folder "${folder.name}" not removed:`, err);
+    }
   }
 }
 
@@ -264,11 +303,13 @@ async function install(choice = null, bundle = null) {
     if (!choice) return null;
   }
 
-  const folder = plan.some((p) => !p.macro) ? await macroFolder() : null;
-  const done = { created: [], replaced: [], opened: [], failed: [] };
+  const folders = await resolveFolders(plan);
+  const done = { created: [], replaced: [], opened: [], moved: [], removedFolders: [], failed: [] };
+  const vacatedFolders = new Set();
 
   for (const { entry, macro, state } of plan) {
     const bundleFlag = { key: entry.key, hash: entry.hash, bundle: BUNDLE_HASH };
+    const folder = folders.get(entry.folder) ?? null;
 
     try {
       if (state === "missing") {
@@ -287,6 +328,8 @@ async function install(choice = null, bundle = null) {
       }
 
       const update = {};
+      const previousFolderId = macroFolderId(macro);
+      if (folder && previousFolderId !== folder.id) update.folder = folder.id;
       if (state === "differs" && choice.replace) {
         update.type = "script";
         update.command = entry.command;
@@ -301,11 +344,17 @@ async function install(choice = null, bundle = null) {
       await macro.update(update);
       if (update.command) done.replaced.push(macro.name);
       if (update["ownership.default"] !== undefined) done.opened.push(macro.name);
+      if (update.folder !== undefined) {
+        done.moved.push(macro.name);
+        if (previousFolderId) vacatedFolders.add(previousFolderId);
+      }
     } catch (err) {
       console.error(`${MODULE_ID} | ${entry.name} failed:`, err);
       done.failed.push(entry.name);
     }
   }
+
+  await removeVacatedLegacyFolders(vacatedFolders, done);
 
   if (!done.failed.length) {
     try {
@@ -322,6 +371,8 @@ async function install(choice = null, bundle = null) {
   if (done.created.length) parts.push(`created ${done.created.join(", ")}`);
   if (done.replaced.length) parts.push(`replaced ${done.replaced.join(", ")}`);
   if (done.opened.length) parts.push(`opened to players ${done.opened.join(", ")}`);
+  if (done.moved.length) parts.push(`filed ${done.moved.length} in their folders`);
+  if (done.removedFolders.length) parts.push(`removed empty folder ${done.removedFolders.join(", ")}`);
   const summary = parts.length ? parts.join("; ") : "nothing to change";
 
   if (done.failed.length) {

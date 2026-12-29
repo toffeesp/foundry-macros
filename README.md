@@ -6,10 +6,11 @@
 | `end-turn.js` | End the current turn and advance the combat tracker |
 | `end-combat.js` | GM: end the encounter, reset trackers, clean up the scene |
 | `combat-master.js` | Combat window: actions, movement, and launch tiles for the other macros |
+| `target-next-clicked-token.js` | Click tokens to target them: one pick, or a multi-target selection |
 | `sf2e-turn-guide.js` | Starfinder 2e: step-by-step turn window (Start → Target → Act → End) |
 | `opportunity-attacks.js` | GM: watch movement and prompt opportunity attacks |
-| `cast-spell.js` | Spell picker that casts through the system |
-| `roll-saving-throw.js` | Saving throw for every selected token |
+| `cast-spell.js` | Spell picker, cast-level dialog, area templates with live caught-token preview, target saves and scaled damage |
+| `roll-saving-throw.js` | Saving throw for selected tokens with optional DC (pass/fail) |
 | `install-combat-macros.js` | GM: create every macro Combat master links to (generated) |
 | `create-encounter-macro.js` | GM: place NPCs (world actors or compendium) on the map and build an encounter |
 | `scene-setup.js` | GM: set scene visibility and lighting, place PCs, move players to the scene |
@@ -30,10 +31,12 @@ Setup, the selection and condition helpers, and the Drowned Seal puzzle macros.
 1. Run `node tools/build-module.mjs` to rebuild `dist/foundry-macros`.
 2. Copy that folder into Foundry's `Data/modules` directory.
 3. Restart Foundry, enable **Foundry Macros**, and log in as the active GM.
-4. Confirm the install dialog. Macros go into a **Foundry Macros** folder.
+4. Confirm the install dialog. Macros go into separate **Player**,
+   **Starfinder**, **Puzzle**, and **GM** macro folders.
 
 The module prompts once per bundle version. Existing macros are matched by
-name, and edits are kept unless **Replace macros that differ** is checked.
+name, moved into their folder, and edits are kept unless **Replace macros that
+differ** is checked.
 Players need the core **Use Script Macros** permission. Run the dialog again
 with `game.foundryMacros.open()` in the browser console.
 
@@ -95,11 +98,14 @@ macro applies a flat total.
 ## Use
 1. Select your PC's token (or assign a character to your user), or open Combat
    master, which selects the token and names the actor for you.
-2. Target an enemy (right-click → *Target*).
+2. Target one or more enemies (right-click → *Target*, or Combat master's
+   **Hostiles** / **Pick multiple** buttons).
 3. Launch the macro → a dialog lists the weapons with To Hit / Damage.
-4. Click a weapon (or press Enter on a focused row) → the attack rolls, compares
-   to the target's AC, and posts a card.
-5. On a hit, click **Roll Damage** → damage is rolled and applied to the target.
+4. Click a weapon (or press Enter on a focused row) → the attack rolls against
+   every targeted token, compares each roll to that target's AC, and posts a
+   card (one card even with several targets).
+5. On a hit, click **Roll Damage** → damage is rolled and applied to the
+   target; with several targets, each hit target gets its own damage roll.
 
 ## Behaviour
 - To-hit is rolled as `1d20 + <system attack formula>`: `activity.getAttackData()`
@@ -113,21 +119,39 @@ macro applies a flat total.
 - Criticals use the system's crit threshold (e.g. Champion 19) and its extra crit
   damage. Plain dice double (`1d8+3` → `2d8+3`); dice with modifiers are rolled
   twice. A nat 20 always hits, a nat 1 always misses.
-- Only the **first** targeted token is used.
-- Attack and damage chat cards honour the core *roll mode* setting.
+- **Multiple targets.** With several tokens targeted, clicking a weapon makes one
+  independent attack roll (`1d20` each) against every target: one card lists each
+  target's d20, total, hit/miss/crit and the card's header sums them
+  (`3 hits`, `1 crit · 1 hit · 1 miss`, `All miss`). **Roll Damage** then rolls
+  damage separately for each hit target (doubling dice only for the targets that
+  crit) and posts one damage card listing every target's total and status. A
+  single target keeps the original single-target card. With no target the old
+  unresolved single roll is kept. Set `CFG.multiTarget = false` to restore the
+  old behaviour of using only the first targeted token (the picker then lists
+  only that target too).
+- Attack and damage chat cards honour the core *roll mode* setting (message
+  visibility mode on v14).
 - Attacker and target are stored by UUID, so unlinked tokens are handled
   correctly.
 - **Roll Damage** works only for an owner of the attacker who can update the
-  attack message (its author or a GM), once per attack. The card is marked
+  attack message (its author or a GM), once per attack. On a multi-target card
+  it rolls damage for every hit target on that attack. The card is marked
   `wpn-macro.damageRolled`.
 - Damage is applied by the clicking client, which must have permission to update
   the target actor.
+- **Mixed ownership.** On a multi-target damage card, targets the roller owns are
+  applied immediately and the rest stay pending for the GM. If every hit target
+  is owned (or the GM rolled), all are applied at once.
 - **NPC targets.** When a player rolls damage against a creature they do not own,
   the card keeps the numbers and shows an **Apply** button. Only the active GM can
   apply it. The amounts come from the card's flags and are checked against its
   dice. The `wpn-macro.applied` flag is written before the damage is applied and
   rolled back on failure, so a second click (or a reloaded chat log) cannot apply
   the same hit twice. Applying also rewrites the card to show the new HP.
+  On a multi-target card the Apply button covers every pending target
+  (`Apply damage to N targets`); each target is claimed in the flags before its
+  damage is applied, a target that fails stays pending with the button re-enabled
+  for a retry, and the others are kept.
   With the **Foundry Macros** module enabled, the card button handlers are
   armed automatically at startup, so the GM does not need to run this macro
   first. When the macro is installed standalone, the GM client must have run it
@@ -165,6 +189,13 @@ With a target, the picker shows the distance and marks each weapon:
   of the opposite disposition).
 - **Dimmed red — Out of range**: beyond reach and long range. Still clickable.
 
+With several targets the header shows `Targets (N)` and one chip per target
+(name, AC when shown, distance), and each weapon gets one summary tag: the normal
+verdict when every target agrees, otherwise counts such as
+`In range ×2 · Out of range ×1`, with the worst state colouring the row. Hover
+the tag to see each target's verdict and the weapon's reach / range. The hint
+under the list says the weapon will roll one attack against each target.
+
 Distance is measured between the closest squares of the two tokens, with height
 difference counted like a diagonal. Weapon and scene units (ft, m, mi) are
 converted. Hover the tag to see the weapon's reach and range. No marks appear
@@ -178,6 +209,7 @@ Edit `CFG` at the top of the macro:
 | --- | --- | --- |
 | `onlyEquipped` | `false` | list only equipped weapons (natural / unarmed weapons such as Unarmed Strike always count as equipped and are never shown as Stowed) |
 | `requireTarget` | `false` | refuse to roll without a target |
+| `multiTarget` | `true` | attack every targeted token; `false` = use only the first targeted token (old behaviour) |
 | `autoApplyDamage` | `true` | `false` = roll and post damage without applying it |
 | `diceSoNice` | `true` | `false` = suppress the 3D dice animation |
 | `closeOnAttack` | `true` | `false` = keep the weapon picker open for repeat attacks |
@@ -476,8 +508,11 @@ classic Dialog on v11. On v12+ close it with the header ✕.
   anyone: green, amber at half or less, red at a quarter or less, grey at 0. Its
   fill moves in 10% steps, so hit points cannot be worked out from its width.
   Click a target to pan to it; ✕ untargets it,
-  **Clear** untargets all. Hidden or unnamed tokens show as *Unknown creature*
-  to players. It updates when targets change or tokens move. **Post** adds the
+  **Clear** untargets all. **Hostiles** targets every visible, standing token
+  hostile to the window's token (a monster window targets the party; a neutral
+  or tokenless window targets hostile-disposition tokens) and replaces the
+  current targets. Hidden or unnamed tokens show as *Unknown creature* to
+  players. It updates when targets change or tokens move. **Post** adds the
   targets to the chat summary without HP or AC.
 - **Features**: limited-use features (Second Wind, Action Surge, Rage, Channel
   Divinity, Ki / Focus points, …) with uses left, activation and recovery
@@ -517,10 +552,15 @@ classic Dialog on v11. On v12+ close it with the header ✕.
   `rollSkill({ skill })` / `rollAbilityCheck({ ability })` on dnd5e 4.1+, and
   `rollSkill(key)` / `rollAbilityTest(key)` on older versions. Owners and the
   GM only.
-- The target picker is the **Pick target** button in the Target panel header,
-  near the top of the window. It also shows when no actor is selected. If the
-  target macro is missing, the button is red and dashed, and clicking it opens
-  the macro check.
+- The Target panel header has **Hostiles**, **Clear** (when several targets),
+  **Pick target** and **Pick multiple**. They show even when no actor is
+  selected. **Pick target** replaces your targets with the next token you
+  click. **Pick multiple** opens the target macro in multi-target mode: click
+  tokens to add or remove them, then right-click, press Enter or Esc (or click
+  empty canvas) to finish; your token selection and the view stay put while you
+  pick. Starting a pick while a target picker is already armed switches modes
+  cleanly. If the target macro is missing, the pick buttons are red and dashed,
+  and clicking one opens the macro check.
 - There is no Opportunity tile. The GM switches the watcher on and off by running
   `opportunity-attacks` from the macro directory or the hotbar. Its names stay
   reserved (`CFG.reservedMacroNames`), so the Attack tile never runs it by mistake.
@@ -534,8 +574,9 @@ once, a GM pastes `GM/install-combat-macros.js` into a Script macro and runs it.
 
 - It lists each linked macro as *Missing*, *Installed (up to date)* or
   *Installed (differs from bundle)*.
-- Missing macros are created in a **Combat master** folder, using the exact
-  name Combat master looks for.
+- Missing macros are created in the **Player** or **GM** macro folder, using
+  the exact name Combat master looks for. Existing ones are moved there too,
+  and an emptied old **Combat master** or **Foundry Macros** folder is removed.
 - With **Let players run the player macros** on, player macros get default
   ownership *Observer*. `opportunity-attacks` is installed too, GM only; it has
   no tile, so drag it to the GM's hotbar.
@@ -551,11 +592,36 @@ node tools/build-installer.mjs
 
 ---
 
+## Target picker (target-next-clicked-token.js)
+
+Player macro; Combat master's **Pick target** / **Pick multiple** buttons run
+the same script.
+
+- Run the macro (or **Pick target**) and click a token: it replaces your targets
+  and the picker closes. The view snaps back to the token you had selected when
+  you armed the macro.
+- **Shift-click** a token to start a multi-target selection: the token is added
+  (or kept) and the picker stays armed. In multi-target mode every click toggles
+  that token in your targets, so you can click several tokens in a row without
+  holding Shift. Right-click, Enter, Esc or clicking empty canvas finishes and
+  keeps the targets picked so far.
+- **Pick multiple** in Combat master arms multi-target mode directly. While
+  armed, your previous token selection is restored after each click and the
+  view is not moved, so Combat master keeps showing the same creature.
+- Clicking empty canvas, pressing Esc or right-click cancels a single-target
+  pick without changing your targets. Changing scene, or running the macro
+  again while armed, cancels the picker.
+- Uses `TokenLayer#setTargets(ids, { mode })` on v13+ and
+  `Token#setTarget` on v11–v12.
+
+---
+
 ## Turn guide, Starfinder 2e (sf2e-turn-guide.js)
 
 Foundry v13–v14, Starfinder 2e (`sf2e`); also runs on Pathfinder 2e. One
-self-contained macro with no companion macros. It is not part of the installer
-or the module bundle.
+self-contained macro with no companion macros. It is not part of the
+install-combat-macros installer; in the module it is filed under
+**Starfinder**.
 
 The four steps sit in a row at the top. **Back** / **Next** walk through them in
 order, and a click on a step jumps to it.
@@ -607,19 +673,104 @@ must be viewing the scene.
 
 ## Cast spell (cast-spell.js)
 
-dnd5e 2.x–5.x (5.1+ uses `system.method` / `system.prepared`).
+dnd5e 2.x–6.x. The cast dialog and target resolution use the dnd5e activity
+system (4.x+, including the 2024 PHB spells).
 
 - Uses the Combat master hint if it is under 5 seconds old, else the single
   selected token, else your assigned character. Several selected tokens stop the
   macro with a warning.
-- Asks before casting an unprepared or slotless spell.
-- Enter in the search box casts the first match.
-- No scene is needed.
+- The picker lists spells by level with school, casting time, range,
+  concentration/ritual, unprepared/no-slot tags and, from the spell's activity:
+  - saving throw ability and spell DC (for example `DEX save · DC 13`),
+  - spell attack kind and bonus (`Ranged attack +5`),
+  - damage or healing at the spell's own level (`8d6 Fire`,
+    `2d8 + 3 Hit Points`),
+  - upcast increase (`↑ +1d6/slot`),
+  - area of effect (`20-foot Sphere`, `15-foot Cone`,
+    `100-foot-long, 5-foot-wide Line`).
+- Clicking a spell (or Enter in the search box for the first match) opens the
+  **Cast** dialog:
+  - **Activity**, only when the spell has several (Sleep, Banishing Smite, …).
+  - **Cast at level**: every slot level with slots, plus Pact Magic when its
+    level is high enough, with slot counts. Defaults to the lowest level that
+    still has a slot. The preview updates live: area of effect, saving throw
+    ability and DC, damage/healing **scaled to the chosen slot** (Fireball 8d6
+    at 3rd, 10d6 at 5th; Blight 9d8 at 5th; Cure Wounds 4d8 + 3 at 2nd),
+    half/none on a successful save, and the targets. If a leveled spell's
+    formula does not change when upcast (Magic Missile darts), the dialog says
+    so instead of silently rolling the base formula.
+  - **Targets** currently targeted by the user. For an area spell the dialog
+    says that the template placed after Cast sets the targets instead.
+  - **Roll saving throws** and **Roll damage** checkboxes for save spells. For
+    an area spell the save option reads `Roll … saving throws for each creature
+    caught in the area` and is enabled even when nothing is targeted.
+  - Cast spends the selected slot and runs the system's activity workflow for
+    consumption, concentration, templates and effects. Utility, summon, check
+    and other non-damaging activities open the system's own usage dialog.
+- **Area spells** (Fireball, Burning Hands, Lightning Bolt, Moonbeam,
+  Thunderwave, Mass Cure Wounds, …; dnd5e 6.x on Foundry v13+ with Regions):
+  - Clicking Cast starts the system's template placement
+    (`TemplatePlacement.fromActivity`) **before** the slot is spent. The ghost
+    area follows the cursor; the tokens it currently catches are outlined in
+    gold and listed next to the cursor (`Caught: Ghoul, Skeleton ×3`), updated
+    as the area moves.
+  - Right-click or Esc cancels placement: nothing is spent and no card is
+    posted (`… was not cast — no area was placed.`).
+  - The caught list respects walls: dnd5e's template region is restricted
+    against walls, and the preview is clipped the same way. It also respects
+    token visibility: hidden tokens and tokens the caster cannot see are never
+    outlined or targeted, and the caster's own token is excluded.
+  - Once the template is placed, every visible creature caught in it becomes
+    the target instead of the tokens targeted beforehand: the caught tokens are
+    recorded as the usage card's targets, each rolls its saving throw against
+    the spell DC, and the damage (or healing) card lists the same targets so
+    the GM's damage tray applies full / half / no damage per creature from its
+    own save result. With nobody caught the saves are skipped, the
+    notification says `no creatures in the area`, and damage is still rolled.
+  - If the area cannot be placed (no scene open, no `REGION_CREATE`
+    permission, or an older dnd5e without `TemplatePlacement`), the dialog says
+    so and the cast falls back to the tokens targeted beforehand. Utility
+    spells with an area (Detect Magic) show the area in the preview and place
+    it from the system's own usage dialog as before.
+- **Save spells.** After the cast card is created:
+  - each target recorded on the card rolls its saving throw against the caster's
+    spell DC (the system roll card shows the ability, total, DC and success or
+    failure);
+  - the damage is rolled with the spell scaled to the slot used (`10d6` for a
+    5th-level Fireball) and linked to the cast card;
+  - dnd5e's damage tray on the GM's client multiplies by save outcome: full on
+    a failed save, half for `half` on a successful save, none for `none`. The GM
+    clicks Apply as usual. A notification summarises the DC, who passed/failed
+    and the damage total.
+  - For a non-area spell with no targets selected (or an area spell with
+    nobody in the area) the saves are skipped and damage is still rolled; the
+    card's own save button can be used afterwards.
+- **Attack spells** open the system attack roll dialog at the chosen slot; the
+  card's Damage button rolls the damage at the same cast level (Guiding Bolt
+  4th = 7d6). **Damage and healing activities** (Magic Missile, Cure Wounds)
+  roll at the chosen slot immediately after the cast card, without the extra
+  roll dialog.
+- Asks before casting an unprepared spell or when the chosen level has no slot
+  left; casting anyway keeps the chosen level for scaling and does not spend a
+  slot.
+- Spells without activities (dnd5e 2.x/3.x items) fall back to `item.use()`.
+- No scene is needed for non-area spells; area spells place their template on
+  the current scene and fall back to the selected targets when there is no map.
+- `CFG.autoRollSaves` and `CFG.autoRollDamage` (both default `true`) turn off the
+  automatic target saves / damage for save spells.
 
 ## Saving throws (roll-saving-throw.js)
 
+- Select the tokens first (player or GM), run the macro, pick the ability and
+  optionally enter a DC (for example a spell's save DC). A DC becomes the roll's
+  target, so each roll card shows the DC and success/failure, and the
+  notification counts passed and failed saves. Leave the DC blank for a plain
+  roll.
+- The dialog lists the actors the roll will cover.
 - Uses `rollSavingThrow` on dnd5e 4.1+ and `rollAbilitySave` on 4.0 and earlier.
 - Each unlinked token rolls separately; a linked actor rolls once.
-- `CFG.fastForward` (default `false`) skips each actor's roll dialog.
-- Offers a Concentration save when the system supports it.
+- `CFG.fastForward` (default `false`) skips each actor's roll dialog;
+  `CFG.defaultDC` pre-fills the DC field (default blank).
+- Offers a Concentration save when the system supports it (DC 10 unless a DC
+  is entered).
 - Cancelled rolls are counted separately.

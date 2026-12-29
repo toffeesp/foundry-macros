@@ -6,11 +6,18 @@
  * Run the macro, then click a token: that token becomes your target and the
  * picker switches itself off.
  *
- *   • Shift-click  → add to the current targets instead of replacing them
- *   • After targeting, the view snaps back to the token you had selected when
+ *   • Shift-click  → start a multi-target selection: the clicked token is added
+ *     and the picker stays armed. Click more tokens to add or remove them;
+ *     right-click, Enter, Esc or clicking empty canvas finishes.
+ *   • Combat master's "Pick multiple" button arms the same multi-target mode
+ *     straight away (every click toggles a target).
+ *   • After the pick, the view snaps back to the token you had selected when
  *     you armed the macro (your character), so you can carry on from there
- *     (set CFG.panOnlyIfOffscreen to pan only when that token is off-screen)
- *   • Click empty canvas, press Esc, change scene, or re-run the macro → cancel
+ *     (set CFG.panOnlyIfOffscreen to pan only when that token is off-screen).
+ *     In multi-target mode the previous token selection is restored after each
+ *     click and the view is not moved.
+ *   • Click empty canvas, press Esc, right-click, change scene, or re-run the
+ *     macro → cancel (or finish, once multi-target mode is active).
  *
  * Version support: v11, v12 and v13+. Uses TokenLayer#setTargets(ids, {mode})
  * where available (v13+), else Token#setTarget(targeted, {releaseOthers}).
@@ -43,11 +50,21 @@
   // Tokens only receive clicks while the Token layer is active.
   if (!canvas.tokens.active) canvas.tokens.activate();
 
-  // The token the view (and, if needed, control) returns to after the pick.
+  // Combat master publishes its hint right before it runs this macro; `multi`
+  // makes the "Pick multiple" button open the picker in multi-target mode.
+  const hint = game.__combatMasterActor;
+  const hintActive = !!hint && Date.now() - (hint.at ?? 0) < 5000;
+  let multi = hintActive && hint.multi === true;
+
+  // The token the view (and, if needed, control) returns to after a single pick.
   const focusToken = findFocusToken();
+  // In multi-target mode every click is a target toggle, so restore whatever
+  // was selected before instead of letting the clicked token take over.
+  const initialControlled = [...(canvas.tokens.controlled ?? [])];
   const TokenClass = CONFIG.Token?.objectClass ?? null;
 
   const bound = [];
+  const handled = new WeakSet();
   const view = canvas.app?.view ?? null;
   const oldCursor = view?.style.cursor ?? "";
   let done = false;
@@ -59,6 +76,7 @@
     }
     bound.length = 0;
     window.removeEventListener("keydown", onKeyDown, true);
+    window.removeEventListener("contextmenu", onContextMenu, true);
     Hooks.off("canvasTearDown", onSceneChange);
     Hooks.off("canvasReady", onSceneChange);
     if (view) view.style.cursor = oldCursor;
@@ -77,16 +95,42 @@
     if (notify) ui.notifications.info("Target picker cancelled.");
   }
 
+  function finishMulti() {
+    if (!finish()) return;
+    const n = game.user.targets?.size ?? 0;
+    ui.notifications.info(
+      n
+        ? `Targeting finished — ${n} target${n === 1 ? "" : "s"}.`
+        : "Targeting finished — no targets."
+    );
+  }
+
   function isTyping(event) {
     const el = event.target;
     return !!el && (el.isContentEditable === true || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName ?? ""));
   }
 
   function onKeyDown(event) {
-    if (event.key !== "Escape" || isTyping(event)) return;
+    if (isTyping(event)) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (multi) finishMulti();
+      else cancel();
+      return;
+    }
+    if (event.key === "Enter" && multi) {
+      event.preventDefault();
+      event.stopPropagation();
+      finishMulti();
+    }
+  }
+
+  function onContextMenu(event) {
     event.preventDefault();
     event.stopPropagation();
-    cancel();
+    if (multi) finishMulti();
+    else cancel();
   }
 
   function onSceneChange() {
@@ -131,12 +175,6 @@
     return null;
   }
 
-  function isOwnedByMe(token) {
-    if (!token) return false;
-    if (token.actor && token.actor.isOwner === true) return true;
-    return !!(token.document && token.document.isOwner === true);
-  }
-
   // Is the canvas point inside the visible part of the canvas?
   function isOnScreen(point) {
     try {
@@ -148,12 +186,17 @@
     }
   }
 
-  function applyTarget(token, add) {
+  // mode: "replace" | "acquire" (add) | "release" (remove)
+  function applyTarget(token, mode = "replace") {
     if (typeof canvas.tokens.setTargets === "function") {
-      canvas.tokens.setTargets([token.id], { mode: add ? "acquire" : "replace" });
+      canvas.tokens.setTargets([token.id], { mode });
     } else {
-      token.setTarget(true, { releaseOthers: !add });
+      token.setTarget(mode !== "release", { releaseOthers: mode === "replace" });
     }
+  }
+
+  function isTargeted(token) {
+    return Array.from(game.user.targets ?? []).some((t) => t.id === token.id);
   }
 
   // Recenter on the player's token and give control back if clicking the
@@ -187,14 +230,18 @@
       }
     };
 
-    // Run after Foundry's own pointerup handler has applied token selection.
+    afterPointerUp(restore);
+  }
+
+  // Run `fn` after Foundry's own pointerup handler has applied token selection.
+  function afterPointerUp(fn) {
     let timer = null;
     const onUp = () => {
       window.removeEventListener("pointerup", onUp, true);
       window.removeEventListener("pointercancel", onUp, true);
       if (timer !== null) clearTimeout(timer);
       timer = null;
-      setTimeout(restore, 0);
+      setTimeout(fn, 0);
     };
     window.addEventListener("pointerup", onUp, true);
     window.addEventListener("pointercancel", onUp, true);
@@ -202,19 +249,82 @@
     timer = setTimeout(onUp, 1000);
   }
 
+  // Multi-target mode: keep clicking without changing the selected/controlled
+  // tokens (Combat master follows the controlled token). Shift-clicking makes
+  // Foundry add the clicked token to the selection, so restore only when the
+  // selection actually differs, and always release the extras.
+  function restoreSelectionSoon() {
+    afterPointerUp(async () => {
+      try {
+        const live = initialControlled.filter((t) => t && !t.destroyed);
+        if (!live.length) {
+          canvas.tokens?.releaseAll?.();
+          return;
+        }
+        const current = canvas.tokens.controlled ?? [];
+        const same = current.length === live.length && live.every((t) => current.includes(t));
+        if (same) return;
+        let first = true;
+        for (const token of live) {
+          if (typeof token.control !== "function") continue;
+          await token.control({ releaseOthers: first });
+          first = false;
+        }
+      } catch (err) {
+        console.warn("Could not restore the token selection:", err);
+      }
+    });
+  }
+
+  function announceTargets() {
+    const names = Array.from(game.user.targets ?? []).map((t) => t.name);
+    if (names.length) {
+      ui.notifications.info(
+        `Targets (${names.length}): ${names.join(", ")} — click more tokens, right-click or Enter to finish.`
+      );
+    } else {
+      ui.notifications.info("No targets — click a token to add it, Esc to finish.");
+    }
+  }
+
+  function toggleToken(token) {
+    applyTarget(token, isTargeted(token) ? "release" : "acquire");
+    restoreSelectionSoon();
+    announceTargets();
+  }
+
   function onPointerDown(event) {
     if ((event.button ?? 0) !== 0) return; // left button only
+    // A token's pointerdown bubbles to the stage; handle each DOM event once.
+    // PIXI may reuse its wrapper object, so key on the native DOM event.
+    const key = event.nativeEvent ?? event;
+    if (handled.has(key)) return;
+    handled.add(key);
 
     const token = tokenFrom(event);
     if (!token) {
-      cancel(); // clicked empty canvas
+      if (multi) finishMulti(); // clicked empty canvas: keep what was picked
+      else cancel();
       return;
     }
-    if (!finish()) return; // already handled by the token listener
 
-    const add = event.shiftKey === true;
-    applyTarget(token, add);
-    ui.notifications.info(`${add ? "Added target" : "Target"}: ${token.name}`);
+    if (multi) {
+      toggleToken(token);
+      return;
+    }
+
+    if (event.shiftKey === true) {
+      // Shift-click starts a multi-target selection and stays armed.
+      multi = true;
+      if (!isTargeted(token)) applyTarget(token, "acquire");
+      restoreSelectionSoon();
+      announceTargets();
+      return;
+    }
+
+    if (!finish()) return; // already handled by the token listener
+    applyTarget(token, "replace");
+    ui.notifications.info(`Target: ${token.name}`);
     focusBack(token);
   }
 
@@ -232,12 +342,19 @@
   }
 
   window.addEventListener("keydown", onKeyDown, true);
+  window.addEventListener("contextmenu", onContextMenu, true);
   Hooks.on("canvasTearDown", onSceneChange);
   Hooks.on("canvasReady", onSceneChange);
   if (view) view.style.cursor = "crosshair";
 
   game[KEY] = { cancel };
-  ui.notifications.info(
-    "Target picker armed — click a token (Shift-click to add, Esc to cancel)."
-  );
+  if (multi) {
+    ui.notifications.info(
+      "Multi-target picker armed — click tokens to add or remove targets, right-click or Enter to finish."
+    );
+  } else {
+    ui.notifications.info(
+      "Target picker armed — click a token (Shift-click to pick several, Esc to cancel)."
+    );
+  }
 })();

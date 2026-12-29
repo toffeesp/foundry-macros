@@ -22,7 +22,7 @@ const entries = BUNDLE.map((b) => {
 });
 
 const bundleHash = createHash("sha1")
-  .update(entries.map((e) => e.hash).join(""))
+  .update(entries.map((e) => `${e.folder}\0${e.hash}`).join(""))
   .digest("hex")
   .slice(0, 12);
 

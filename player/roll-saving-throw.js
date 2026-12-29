@@ -1,11 +1,16 @@
 // Foundry VTT macro (Script type) - roll a saving throw for the selected tokens.
 //
-// D&D 5e (dnd5e). Select one or more tokens first, then run the macro, pick
-// the ability from the dropdown, and the save is rolled for each actor.
+// D&D 5e (dnd5e), player or GM. Select one or more tokens first, then run the
+// macro, pick the ability from the dropdown, optionally enter the DC (for
+// example a spell's save DC), and the save is rolled for each actor.
 //
-//   • Uses actor.rollSavingThrow({ ability }) on dnd5e 4.1+ and falls back to
-//     actor.rollAbilitySave() on v2/v3/4.0
-//   • Offers a Concentration save when the system supports it
+//   • Uses actor.rollSavingThrow({ ability, target: dc }) on dnd5e 4.1+ and
+//     falls back to actor.rollAbilitySave() on v2/v3/4.0
+//   • A DC sets the roll's target, so every roll card shows the DC and whether
+//     the save succeeded or failed; the summary notification counts both
+//   • Leave the DC blank for a plain saving throw with no pass/fail result
+//   • Offers a Concentration save when the system supports it (DC defaults to
+//     10 when left blank, as in the rules)
 //   • Each token is rolled for once; linked actors shared by several tokens are
 //     rolled only once (unlinked copies of the same creature each roll)
 //   • The roll dialog / fast-forward behaviour follows the client's settings,
@@ -13,7 +18,8 @@
 //   • Rolls cancelled in their dialog are reported as skipped, not as rolled
 (async () => {
   var CFG = {
-    fastForward: false   // true = skip each actor's roll configuration dialog
+    fastForward: false,  // true = skip each actor's roll configuration dialog
+    defaultDC: ""        // optional pre-filled DC (for example 15); "" = blank
   };
 
   if (!canvas || !canvas.ready) return ui.notifications.warn("Open a scene first.");
@@ -79,21 +85,40 @@
   var canConcentrate = actors.some(function (a) { return typeof a.rollConcentration === "function"; });
   if (canConcentrate) options.push({ key: CONCENTRATION, label: "Concentration" });
 
+  var actorNames = actors.map(function (a) { return a.name; });
   var html =
     '<div class="form-group"><label>Saving throw</label>' +
     '<div class="form-fields"><select name="save">' +
     options.map(function (o) {
       return '<option value="' + esc(o.key) + '">' + esc(o.label) + "</option>";
     }).join("") +
-    "</select></div></div>";
+    "</select></div></div>" +
+    '<div class="form-group"><label>DC <span class="hint">(optional)</span></label>' +
+    '<div class="form-fields"><input type="number" name="dc" min="1" max="40" step="1" ' +
+    'placeholder="e.g. 15" value="' + esc(CFG.defaultDC == null ? "" : CFG.defaultDC) + '" /></div></div>' +
+    '<p class="notes" style="margin:.25rem 0 0"><strong>' +
+    actors.length + " actor" + (actors.length === 1 ? "" : "s") + ":</strong> " +
+    esc(actorNames.join(", ")) + "</p>";
 
   var chosen = await pickSave(html);
-  if (!chosen) return;
+  if (!chosen || !chosen.save) return;
+
+  // Blank DC = plain saving throw with no pass/fail target.
+  var dc = chosen.dc === null || chosen.dc === undefined || chosen.dc === "" ? null : Number(chosen.dc);
+  if (dc !== null && (!Number.isFinite(dc) || dc < 1)) {
+    return ui.notifications.warn("Enter a DC of 1 or more, or leave the DC blank.");
+  }
+  var hasDC = dc !== null;
 
   var rolled = 0;
   var skipped = 0;
   var failed = 0;
+  var passed = 0;
+  var missed = 0;
   var ff = !!CFG.fastForward;
+  var isConc = chosen.save === CONCENTRATION;
+  // Concentration saves default to DC 10 (the system sets that target itself).
+  var targetDC = hasDC ? dc : (isConc ? 10 : null);
 
   for (var k = 0; k < actors.length; k++) {
     var who = actors[k];
@@ -104,20 +129,34 @@
       // so the client's own modifier keys / settings still apply.
       var v4 = typeof who.rollSavingThrow === "function";
       var dialogCfg = ff ? { configure: false } : {};
-      if (chosen === CONCENTRATION) {
+      if (isConc) {
         if (typeof who.rollConcentration !== "function") {
           failed += 1;
           continue;
         }
         // 4.1-4.x treat a concentration config without `legacy: false` as the
         // old options object (and warn); 5.x dropped that path.
-        result = v4
-          ? await who.rollConcentration(isDnd5eV5() ? {} : { legacy: false }, dialogCfg)
-          : await who.rollConcentration(ff ? { fastForward: true } : {});
+        var concCfg;
+        if (v4) {
+          concCfg = isDnd5eV5() ? {} : { legacy: false };
+        } else {
+          concCfg = ff ? { fastForward: true } : {};
+        }
+        if (hasDC) concCfg.target = dc;
+        result = v4 ? await who.rollConcentration(concCfg, dialogCfg) : await who.rollConcentration(concCfg);
       } else if (v4) {
-        result = await who.rollSavingThrow({ ability: chosen }, dialogCfg);
+        var saveCfg = { ability: chosen.save };
+        if (hasDC) saveCfg.target = dc;
+        // Put the DC in the roll card's flavor too, so the card itself says
+        // what was rolled against ("Constitution Saving Throw · DC 13").
+        var messageCfg = hasDC
+          ? { data: { flavor: abilityLabel(chosen.save) + " Saving Throw · DC " + dc } }
+          : {};
+        result = await who.rollSavingThrow(saveCfg, dialogCfg, messageCfg);
       } else if (typeof who.rollAbilitySave === "function") {
-        result = await who.rollAbilitySave(chosen, ff ? { fastForward: true } : {});
+        var oldCfg = ff ? { fastForward: true } : {};
+        if (hasDC) oldCfg.target = dc;
+        result = await who.rollAbilitySave(chosen.save, oldCfg);
       } else {
         failed += 1;
         continue;
@@ -129,12 +168,31 @@
     }
 
     // A cancelled roll dialog resolves to null (or an empty array on v4+).
-    if (!result || (Array.isArray(result) && !result.length)) skipped += 1;
-    else rolled += 1;
+    var rolls = Array.isArray(result) ? result : (result ? [result] : []);
+    if (!rolls.length) {
+      skipped += 1;
+      continue;
+    }
+    rolled += 1;
+
+    if (targetDC !== null) {
+      for (var r = 0; r < rolls.length; r++) {
+        var roll = rolls[r];
+        if (!roll) { skipped += 1; rolled -= 1; continue; }
+        var ok = typeof roll.isSuccess === "boolean"
+          ? roll.isSuccess
+          : Number(roll.total) >= targetDC;
+        if (ok) passed += 1;
+        else missed += 1;
+      }
+    }
   }
 
-  var what = chosen === CONCENTRATION ? "Concentration" : chosen.toUpperCase();
+  var what = isConc ? "Concentration" : chosen.save.toUpperCase();
   var message = "Rolled " + what + " save for " + rolled + " actor(s)";
+  if (targetDC !== null) {
+    message += " vs DC " + targetDC + " (" + passed + " passed, " + missed + " failed)";
+  }
   if (skipped) message += ", " + skipped + " cancelled";
   if (failed) message += ", " + failed + " failed";
   ui.notifications.info(message + ".");
@@ -143,6 +201,13 @@
     var v = game.system.version;
     var isNewer = foundry.utils && foundry.utils.isNewerVersion;
     return typeof isNewer === "function" ? isNewer(v, "4.99") : parseInt(v, 10) >= 5;
+  }
+
+  function abilityLabel(key) {
+    var entry = CONFIG.DND5E && CONFIG.DND5E.abilities && CONFIG.DND5E.abilities[key];
+    var label = entry && typeof entry !== "string" ? entry.label : entry;
+    if (!label) return String(key || "").toUpperCase();
+    return typeof game.i18n.localize === "function" ? game.i18n.localize(label) : String(label);
   }
 
   // ---------------------------------------------------------------------
@@ -165,7 +230,10 @@
               // v12 passes the dialog's element, v13+ the DialogV2 instance.
               var root = (button && button.form) || (dialog && dialog.element) || dialog;
               var sel = root && root.querySelector ? root.querySelector('select[name="save"]') : null;
-              return sel ? sel.value : null;
+              if (!sel) return null;
+              var dcInput = root.querySelector('input[name="dc"]');
+              var raw = dcInput ? String(dcInput.value == null ? "" : dcInput.value).trim() : "";
+              return { save: sel.value, dc: raw === "" ? null : Number(raw) };
             }
           },
           { action: "cancel", label: "Cancel", callback: function () { return null; } }
@@ -183,7 +251,10 @@
             label: "Roll",
             callback: function (root) {
               var sel = root.find('select[name="save"]');
-              resolve(sel && sel.length ? sel.val() : null);
+              if (!sel || !sel.length) { resolve(null); return; }
+              var dcInput = root.find('input[name="dc"]');
+              var raw = dcInput && dcInput.length ? String(dcInput.val() == null ? "" : dcInput.val()).trim() : "";
+              resolve({ save: sel.val(), dc: raw === "" ? null : Number(raw) });
             }
           },
           cancel: { label: "Cancel", callback: function () { resolve(null); } }

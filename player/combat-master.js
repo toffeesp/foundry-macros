@@ -142,7 +142,7 @@
 
   // Bumped whenever the window code changes, so check-combat-master.js can
   // tell a fresh paste from a stale one.
-  game.__combatMasterVersion = "2026-11-30";
+  game.__combatMasterVersion = "2026-12-29";
 
   const esc = (v) => { const s = String(v ?? ""); const f = foundry.utils?.escapeHTML; return f ? f(s) : s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]); };
   const normalize = (s) => String(s ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -188,7 +188,7 @@
       id: "cast",
       label: "Cast",
       icon: "fa-wand-magic-sparkles",
-      hint: "Pick a spell and cast it",
+      hint: "Pick a spell, cast level, saves and damage",
       placement: "move",
       // Same test cast-spell.js uses before it opens.
       unavailableHint: "No spells",
@@ -516,6 +516,51 @@
       }
     }
     game.user.broadcastActivity?.({ targets: Array.from(game.user.targets ?? []).map((t) => t.id) });
+  }
+
+  // Replace the user's targets with `tokens` (tokens already targeted stay so
+  // they are not released and re-acquired).
+  async function setTargetsTo(tokens) {
+    const want = new Set(tokens);
+    for (const t of currentTargets()) {
+      if (want.has(t)) continue;
+      try {
+        t.setTarget(false, { releaseOthers: false, groupSelection: true });
+      } catch (err) {
+        console.warn("combat-master | could not release target:", err);
+      }
+    }
+    for (const t of tokens) {
+      if (Array.from(game.user.targets ?? []).some((x) => x.id === t.id)) continue;
+      try {
+        t.setTarget(true, { releaseOthers: false, groupSelection: true });
+      } catch (err) {
+        console.warn("combat-master | could not add target:", err);
+      }
+    }
+    game.user.broadcastActivity?.({ targets: Array.from(game.user.targets ?? []).map((t) => t.id) });
+  }
+
+  // Target every visible, still-standing token hostile to the window's token
+  // (for a player's friendly token: the enemies; for a monster's token: the
+  // party). A neutral or tokenless window targets hostile-disposition tokens.
+  async function targetHostiles(entry) {
+    if (!canvas?.ready) return ui.notifications.warn("Open a scene first.");
+    const D = CONST.TOKEN_DISPOSITIONS ?? { SECRET: -2, HOSTILE: -1, NEUTRAL: 0, FRIENDLY: 1 };
+    const from = (entry?.tokenId ? canvas?.tokens?.get?.(entry.tokenId) : null)
+      ?? entry?.actor?.getActiveTokens?.()?.[0]
+      ?? null;
+    const want = from?.document?.disposition === D.HOSTILE ? D.FRIENDLY : D.HOSTILE;
+    const hostiles = (canvas.tokens?.placeables ?? []).filter((t) => {
+      if (!t?.actor || t === from) return false;
+      if (!t.visible) return false;
+      if (t.document?.disposition !== want) return false;
+      if (targetHealth(t)?.pct === 0) return false;      // down / defeated
+      return true;
+    });
+    if (!hostiles.length) return ui.notifications.info("No visible hostiles to target.");
+    await setTargetsTo(hostiles);
+    ui.notifications.info(`Targeted ${hostiles.length} hostile${hostiles.length === 1 ? "" : "s"}.`);
   }
 
   function panTo(token) {
@@ -1828,7 +1873,9 @@
       text-transform: uppercase; letter-spacing: .05em; opacity: .65;
     }
     .wpn-cm-targets-none { margin: 0; font-size: .84em; opacity: .65; }
-    .wpn-cm-targets-actions { display: flex; align-items: center; gap: 6px; }
+    .wpn-cm-targets-actions {
+      display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px;
+    }
     .wpn-cm-targets button.wpn-cm-target-pick {
       display: inline-flex; align-items: center; gap: 5px;
       min-height: 26px; padding: 2px 10px; font-weight: 700;
@@ -1838,6 +1885,12 @@
     .wpn-cm-targets button.wpn-cm-target-pick:disabled { opacity: .5; cursor: default; }
     .wpn-cm-targets button.wpn-cm-target-pick.is-missing { border-style: dashed; color: #b42318; }
     .wpn-cm-targets button.wpn-cm-target-pick i { margin: 0; }
+    .wpn-cm-targets button[data-cm-action="targetHostiles"] {
+      display: inline-flex; align-items: center; gap: 5px;
+      min-height: 26px; padding: 2px 8px; font-weight: 600;
+    }
+    .wpn-cm-targets button[data-cm-action="targetHostiles"] i { margin: 0; }
+    .wpn-cm-targets button[data-cm-action="targetHostiles"]:disabled { opacity: .5; cursor: default; }
     .wpn-cm-target {
       --disp: rgba(0, 0, 0, .3);
       display: flex; align-items: center; gap: 9px;
@@ -2185,27 +2238,47 @@
             <i class="fa-solid fa-crosshairs" aria-hidden="true"></i>
             ${targets.length > 1 ? `Targets (${targets.length})` : "Target"}
           </span>
-          <span class="wpn-cm-targets-actions">${clear}${targetPickMarkup()}</span>
+          <span class="wpn-cm-targets-actions">${targetHostilesMarkup()}${clear}${targetPickMarkup()}</span>
         </div>
-        ${rows || `<p class="wpn-cm-targets-none">No target. Use Pick target, or press T over a token.</p>`}
+        ${rows || `<p class="wpn-cm-targets-none">No target. Use Pick target or Pick multiple, or press T over a token.</p>`}
       </div>`;
   }
 
-  // The Target launcher, shown at the top of the window instead of the grid.
+  // Target all visible, standing hostiles relative to the window's token.
+  function targetHostilesMarkup() {
+    const blocked = !canvas?.ready;
+    return `<button type="button" class="wpn-cm-mini" data-cm-action="targetHostiles"
+              title="Target every visible hostile token"${blocked ? " disabled" : ""}>
+      <i class="fa-solid fa-skull" aria-hidden="true"></i> Hostiles
+    </button>`;
+  }
+
+  // The Target launchers, shown at the top of the window instead of the grid.
+  // "Pick target" replaces the targets with one click; "Pick multiple" opens
+  // the same macro in multi-target mode (each click toggles a target).
   function targetPickMarkup() {
     const macro = launcherMacro("target");
     const blocked = !canvas?.ready;
     const names = (CFG.macroNames.target ?? []).join(" / ");
-    const title = blocked
-      ? "Open a scene first"
-      : macro
-        ? `Click a token to target it — runs ${macro.name}`
-        : `Target macro not found: ${names}`;
     const off = blocked || busy === "target";
-    return `<button type="button" class="wpn-cm-mini wpn-cm-target-pick${macro ? "" : " is-missing"}"
-              data-cm-launch="target" title="${esc(title)}"${off ? " disabled" : ""}>
-      <i class="fa-solid fa-crosshairs" aria-hidden="true"></i> Pick target
-    </button>`;
+    if (!macro) {
+      const title = blocked ? "Open a scene first" : `Target macro not found: ${names}`;
+      return `<button type="button" class="wpn-cm-mini wpn-cm-target-pick is-missing"
+                data-cm-launch="target" title="${esc(title)}"${off ? " disabled" : ""}>
+        <i class="fa-solid fa-crosshairs" aria-hidden="true"></i> Pick target
+      </button>`;
+    }
+    return `
+      <button type="button" class="wpn-cm-mini wpn-cm-target-pick"
+                data-cm-launch="target"
+                title="Click a token to replace your targets — runs ${esc(macro.name)}"${off ? " disabled" : ""}>
+        <i class="fa-solid fa-crosshairs" aria-hidden="true"></i> Pick target
+      </button>
+      <button type="button" class="wpn-cm-mini wpn-cm-target-pick"
+                data-cm-launch="target" data-cm-multi="1"
+                title="Click tokens to add or remove targets; right-click or Enter to finish — runs ${esc(macro.name)}"${off ? " disabled" : ""}>
+        <i class="fa-solid fa-bullseye" aria-hidden="true"></i> Pick multiple
+      </button>`;
   }
 
   function slotsTrackerMarkup(entry) {
@@ -2898,8 +2971,13 @@
   /* ----------------------------- interaction ------------------------------ */
 
   async function onTrackerAction(action, btn) {
-    // Turn control does not depend on this window having an actor.
+    // Turn control and targeting hostiles do not depend on this window having an actor.
     if (action === "endTurn") return endTurn();
+    if (action === "targetHostiles") {
+      await targetHostiles(activeEntry());
+      render();
+      return;
+    }
 
     const entry = activeEntry();
     if (!entry) return;
@@ -3028,6 +3106,11 @@
     const name = macro?.name ?? `${launcher.label} (built in)`;
 
     try {
+      // Picking again switches modes cleanly: stop an armed target picker first
+      // instead of letting the macro's own re-run toggle cancel it.
+      if (id === "target") {
+        try { game.__nextTokenTargetPicker?.cancel?.(false); } catch { /* ignore */ }
+      }
       // Make the companion macro work on the actor this window shows. The
       // hint is stamped last, right before the run, so its 5 s window holds.
       const entry = activeEntry();
@@ -3052,7 +3135,7 @@
     if (action) return onTrackerAction(action, btn);
 
     const id = btn.dataset.cmLaunch;
-    if (id) return launch(id);
+    if (id) return launch(id, btn.dataset.cmMulti === "1" ? { multi: true } : {});
   }
 
   if (!game[CLICK_KEY]) {

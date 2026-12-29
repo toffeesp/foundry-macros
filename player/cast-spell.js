@@ -1,22 +1,49 @@
 // Foundry VTT macro (Script type) - cast one of the current user's spells.
 //
-// D&D 5e (dnd5e). Select your token (or have a character assigned to your user),
-// run the macro, pick a spell from the list, and it is cast through the normal
-// dnd5e item workflow (slot consumption, attack/save/damage cards, etc.).
+// D&D 5e (dnd5e) with the 2024 rules / PHB 2024 spell activities. Select your
+// token (or have a character assigned to your user), run the macro, pick a
+// spell from the list, check the cast options, and cast it through the normal
+// dnd5e activity workflow (slot consumption, templates, concentration, effects).
 //
 //   • Spells are grouped by level, with a searchable list and slot counters
 //   • Each row shows school, casting time, range, concentration/ritual flags,
-//     unprepared state and whether a slot is available
-//   • Click a row (or focus it and press Enter) to cast it; Enter in the search
-//     box casts the first visible spell
+//     the saving throw DC / spell attack bonus, the damage or healing roll at
+//     the spell's own level, the upcast increase, area of effect, unprepared
+//     state and slots
+//   • Click a row (or focus it and press Enter) to open the Cast dialog; Enter
+//     in the search box opens the first visible spell
+//   • The Cast dialog picks the activity (when a spell has several), the slot
+//     level it is cast at (regular or Pact Magic), and previews the area of
+//     effect, the save DC, the scaled damage or healing roll, the targets and
+//     the save outcome
+//   • Casting an area spell (Fireball, Burning Hands, Lightning Bolt, ...)
+//     places the system's area template on the map first: the ghost area
+//     follows the cursor, tokens caught in it are outlined and listed, and
+//     cancelling placement does not spend the slot. Every creature caught in
+//     the placed template becomes the target for the saves and damage, and the
+//     usage card records those targets so the damage tray applies each
+//     creature's own save result
+//   • Casting uses the chosen slot level and the system scales the spell to it:
+//     damage and healing roll at that level (e.g. Fireball at 5th = 10d6)
+//   • Save spells: the targets' saving throws are rolled against the caster's
+//     spell DC, then the damage is rolled and linked to the cast card, so the
+//     GM's system damage tray applies full damage on a failed save and half
+//     (or none) on a successful one
+//   • Attack spells open the attack roll dialog, then the card's Damage button
+//     rolls the spell's damage at the level it was cast
 //   • Asks for confirmation before casting an unprepared spell or a spell with
 //     no slot left at its level or higher
-//   • Works on dnd5e v2 to v5 (uses item.use(), which forwards to activities on v4+)
+//   • Works on dnd5e v2 to v6+ (legacy item.use() fallback for old spells)
 
 (async () => {
   if (!game.system || game.system.id !== "dnd5e") {
     return ui.notifications.warn("This macro is written for the D&D 5e system.");
   }
+
+  const CFG = {
+    autoRollSaves: true,   // save spells: roll each target's save against the spell DC after casting
+    autoRollDamage: true   // save spells: roll the spell's damage at the slot level used, linked to the card
+  };
 
   const esc = (v) => {
     const s = String(v ?? "");
@@ -190,6 +217,24 @@
       color: #b42318; background: rgba(180, 35, 24, .12);
       opacity: 1; font-weight: 600;
     }
+    .wpn-tag-save {
+      color: #8a5a00; background: rgba(176, 132, 24, .16); opacity: .95;
+    }
+    .wpn-tag-atk {
+      color: #1d4ed8; background: rgba(37, 99, 235, .12); opacity: .95;
+    }
+    .wpn-tag-dmg, .wpn-tag-heal {
+      color: #8f2d17; background: rgba(180, 60, 30, .11); opacity: .95;
+    }
+    .wpn-tag-heal {
+      color: #1a7f37; background: rgba(26, 127, 55, .12);
+    }
+    .wpn-tag-up {
+      color: #1a7f37; background: rgba(26, 127, 55, .10); opacity: .95;
+    }
+    .wpn-tag-area {
+      color: #5b21b6; background: rgba(109, 40, 217, .10); opacity: .95;
+    }
 
     .wpn-spell-level {
       flex: 0 0 auto; align-self: center;
@@ -215,6 +260,62 @@
     /* Row clicks submit the dialog themselves; keep the plumbing button out of sight. */
     button[data-action="wpn-cast-spell"],
     .wpn-spell-dialog button[data-button="cast"] { display: none !important; }
+
+    /* Cast options dialog */
+    .wpn-cast { display: flex; flex-direction: column; gap: 8px; line-height: 1.3; }
+    .wpn-cast-head {
+      display: flex; align-items: center; gap: 10px;
+      padding-bottom: 8px; border-bottom: 1px solid rgba(0, 0, 0, .12);
+    }
+    .wpn-cast-name { font-size: 1.05em; font-weight: 700; line-height: 1.2; }
+    .wpn-cast-meta { font-size: .82em; opacity: .7; }
+    .wpn-cast-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+    .wpn-cast-fields { display: flex; flex-wrap: wrap; gap: 8px; }
+    .wpn-cast-field {
+      display: flex; flex-direction: column; gap: 3px;
+      flex: 1 1 190px; min-width: 0; font-size: .82em;
+    }
+    .wpn-cast-field[hidden] { display: none !important; }
+    .wpn-cast-field > span { font-weight: 600; opacity: .75; }
+    .wpn-cast-field select {
+      width: 100%; height: auto; min-height: 2rem; line-height: normal;
+      padding: 4px 6px; font: inherit; font-size: 1.08em; color: inherit;
+      background: rgba(0, 0, 0, .05);
+      border: 1px solid rgba(0, 0, 0, .18); border-radius: 4px;
+    }
+    .wpn-cast-effect {
+      display: flex; flex-direction: column; gap: 4px;
+      padding: 8px 10px; border-radius: 5px;
+      background: rgba(0, 0, 0, .04); border: 1px solid rgba(0, 0, 0, .1);
+    }
+    .wpn-cast-line { display: flex; align-items: flex-start; gap: 7px; }
+    .wpn-cast-line > i { width: 1em; margin-top: .2em; text-align: center; opacity: .65; flex: 0 0 1em; }
+    .wpn-cast-up { font-size: .85em; opacity: .72; }
+    .wpn-cast-warn { color: #8a5a00; opacity: .95; font-weight: 600; }
+    .wpn-cast-targets { display: flex; align-items: flex-start; gap: 7px; font-size: .88em; }
+    .wpn-cast-targets > i { width: 1em; margin-top: .2em; text-align: center; opacity: .65; flex: 0 0 1em; }
+    .wpn-cast-targets-none { opacity: .72; }
+    .wpn-cast-options { display: flex; flex-direction: column; gap: 4px; }
+    .wpn-cast-options[hidden] { display: none !important; }
+    .wpn-cast-opt { display: flex; align-items: flex-start; gap: 6px; font-size: .9em; }
+    .wpn-cast-opt input { margin-top: .2em; flex: 0 0 auto; }
+    .wpn-cast-opt-off { opacity: .55; }
+    .wpn-cast-note { margin: 0; font-size: .85em; opacity: .72; }
+
+    /* Live "caught in the area" hint shown while placing a template. */
+    .wpn-area-hint {
+      position: fixed; z-index: 10000; pointer-events: none;
+      max-width: 320px; padding: 7px 10px;
+      font-size: 13px; line-height: 1.35; color: #f4f1ea;
+      background: rgba(24, 22, 20, .92);
+      border: 1px solid rgba(255, 200, 87, .55); border-radius: 6px;
+      box-shadow: 0 3px 12px rgba(0, 0, 0, .45);
+    }
+    .wpn-area-hint[hidden] { display: none !important; }
+    .wpn-area-hint-title { font-weight: 700; }
+    .wpn-area-hint-title > span { font-weight: 500; opacity: .8; }
+    .wpn-area-hint-list { margin-top: 2px; }
+    .wpn-area-hint-foot { margin-top: 3px; font-size: .85em; opacity: .6; }
   `;
 
   // Foundry v13 DialogV2 sanitizes its content string and drops inline
@@ -359,6 +460,268 @@
     return "";
   }
 
+  /* --------------------------- spell activities --------------------------- */
+
+  // Activities the macro can run itself without the system's usage dialog. The
+  // usage config is complete (chosen slot + scaling), so the system still does
+  // slot consumption, scaling, templates, concentration and effect cards.
+  const DIRECT_ACTIVITY_TYPES = new Set(["save", "attack", "damage", "heal"]);
+
+  function activitiesOf(sp) {
+    const acts = sp?.system?.activities;
+    if (!acts) return [];
+    let list = [];
+    try { list = Array.from(acts); } catch { list = Object.values(acts); }
+    const usable = list.filter((a) => a && a.canUse !== false);
+    return (usable.length ? usable : list)
+      .slice()
+      .sort((a, b) => (Number(a.sort) || 0) - (Number(b.sort) || 0));
+  }
+
+  // A clone of the spell scaled to the given number of slot levels above its
+  // own level, exactly as the system's chat-card handlers scale it. Cantrips
+  // scale from the actor's character level automatically.
+  function scaledActivityFor(sp, activity, scaling) {
+    const inc = Math.max(0, Number(scaling) || 0);
+    try {
+      const clone = sp.scaledClone(inc);
+      return clone?.system?.activities?.get?.(activity.id) ?? activity;
+    } catch (err) {
+      console.debug("cast-spell | could not scale the spell for preview:", err);
+      return activity;
+    }
+  }
+
+  function abilityName(key) {
+    const entry = (CONFIG.DND5E?.abilities ?? {})[key];
+    const raw = String(entry?.label ?? key ?? "");
+    return /^[A-Z]{2,4}$/.test(raw) ? titleCase(raw) : raw;
+  }
+
+  function abilityShort(key) {
+    const entry = (CONFIG.DND5E?.abilities ?? {})[key];
+    const raw = String(entry?.abbreviation ?? key ?? "");
+    return /^[A-Za-z]{2,4}$/.test(raw) ? raw.toUpperCase() : titleCase(raw);
+  }
+
+  // Damage / healing labels at the activity's current scaling, e.g.
+  // ["8d6 Fire"] or ["2d8 + 3 Hit Points"].
+  function damageLabels(activity) {
+    const source = activity?.labels?.damages ?? activity?.labels?.damage;
+    const list = Array.isArray(source) ? source : source ? [source] : [];
+    const labels = list.map((d) => (typeof d === "string" ? d : d?.label || d?.formula || "")).filter(Boolean);
+    if (labels.length) return labels;
+    try {
+      const cfg = activity?.getDamageConfig?.({}, { formulaOptions: { modifiers: false } });
+      return (cfg?.rolls ?? []).map((r) => (r.parts ?? []).join(" + ")).filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  function saveInfo(activity) {
+    const save = activity?.save;
+    if (!save) return null;
+    let abilities = [];
+    if (typeof save.ability === "string") abilities = [save.ability];
+    else { try { abilities = Array.from(save.ability ?? []); } catch { abilities = []; } }
+    abilities = abilities.filter(Boolean);
+    const dc = Number(save.dc?.value);
+    return {
+      abilities,
+      dc: Number.isFinite(dc) ? dc : null,
+      onSave: activity?.damage?.onSave ?? null
+    };
+  }
+
+  function attackInfo(activity) {
+    const toHit = activity?.labels?.toHit ?? activity?.labels?.modifier ?? "";
+    const raw = activity?.attack?.type?.value ?? activity?.attack?.type ?? "";
+    const kind = String(raw).toLowerCase() === "ranged" ? "Ranged"
+      : String(raw).toLowerCase() === "melee" ? "Melee" : "";
+    return { toHit: typeof toHit === "string" ? toHit : "", kind };
+  }
+
+  // "8d6 Fire" -> "9d6 Fire" gives "+1d6"; healing "2d8 + 3 Hit Points" -> "4d8 + 3" gives "+2d8".
+  function upcastHint(sp, activity, baseLabels) {
+    const level = Number(sp.system?.level) || 0;
+    if (level < 1 || activity?.canScale === false) return "";
+    const base = baseLabels?.[0];
+    if (!base) return "";
+    const next = damageLabels(scaledActivityFor(sp, activity, 1))[0];
+    if (!next || next === base) return "";
+    const re = /^(\d+)d(\d+)/i;
+    const a = String(base).match(re);
+    const b = String(next).match(re);
+    if (a && b && a[2] === b[2]) {
+      const delta = Number(b[1]) - Number(a[1]);
+      if (delta > 0) return "+" + delta + "d" + b[2];
+    }
+    return next;
+  }
+
+  /* --------------------------- area of effect ----------------------------- */
+
+  // Area template of an activity as prepared by dnd5e (e.g. Fireball's 20-foot
+  // Sphere), or null when the activity has no template.
+  function areaInfo(activity) {
+    const tpl = activity?.target?.template;
+    if (!tpl || !tpl.type) return null;
+    const desc = activity?.labels?.description?.template
+      || tpl.labels?.description
+      || tpl.label
+      || "";
+    let text = typeof desc === "string" ? desc.trim() : "";
+    if (!text) {
+      const typeLabel = CONFIG.DND5E?.areaTargetTypes?.[tpl.type]?.label || titleCase(tpl.type);
+      const size = tpl.size ? `${tpl.size}-${tpl.units || "ft"} ` : "";
+      text = (size + typeLabel).trim();
+    }
+    return { type: tpl.type, text: text || titleCase(tpl.type), count: Number(tpl.count) || 1 };
+  }
+
+  // dnd5e 6.x places measured templates as Regions through TemplatePlacement.
+  function templatePlacementApi() {
+    try {
+      const api = dnd5e.canvas?.TemplatePlacement;
+      if (api && typeof api.fromActivity === "function") return api;
+    } catch { /* older dnd5e has no TemplatePlacement */ }
+    return null;
+  }
+
+  // True when this client can place a template on the current map right now.
+  function canPlaceArea() {
+    if (!canvas?.ready || !canvas.scene) return false;
+    if (!templatePlacementApi()) return false;
+    try { return game.user.can("REGION_CREATE"); } catch { return false; }
+  }
+
+  // Tokens inside any of the given regions: visible to the user, with an actor,
+  // and not the caster's own token.
+  function tokensInsideRegions(regions, caster) {
+    const scene = regions[0]?.parent ?? canvas?.scene;
+    if (!scene) return [];
+    const casters = new Set();
+    if (caster) {
+      if (caster.id) casters.add(caster.id);
+      if (caster.uuid) casters.add(caster.uuid);
+    }
+    const out = [];
+    for (const tokenDoc of scene.tokens) {
+      const tokenActor = tokenDoc.actor;
+      if (!tokenActor) continue;
+      if (casters.has(tokenDoc.actorId) || casters.has(tokenActor.id) || casters.has(tokenActor.uuid)) continue;
+      if (!isTokenVisibleToUser(tokenDoc)) continue;
+      let inside = false;
+      for (const region of regions) {
+        try { if (tokenDoc.testInsideRegion(region)) { inside = true; break; } } catch { /* ignore */ }
+      }
+      if (inside) out.push(tokenDoc);
+    }
+    return out;
+  }
+
+  // The template Region dnd5e creates is restricted against walls
+  // (restriction: { enabled: true, type: "move" }), while Foundry's placement
+  // preview is not. Rebuild the preview as the region that will be created so
+  // the live "caught" list matches the final result.
+  function constrainedAreaDocument(previewDoc) {
+    try {
+      const data = previewDoc.toObject();
+      delete data._id;
+      data._shapeConstraints = null;
+      data.restriction = { enabled: true, type: "move" };
+      data.levels = [canvas.level.id];
+      const doc = new CONFIG.Region.documentClass(data, { parent: canvas.scene });
+      if (typeof doc.updateShapeConstraints === "function") doc.updateShapeConstraints({ save: false });
+      return doc;
+    } catch (err) {
+      console.debug("cast-spell | could not constrain the area preview:", err);
+      return previewDoc;
+    }
+  }
+
+  // A hidden token must not be auto-targeted (or revealed) for a player who
+  // cannot see it. The placeable's visibility covers hidden tokens and vision.
+  function isTokenVisibleToUser(tokenDoc) {
+    const obj = tokenDoc.object;
+    if (obj && typeof obj.isVisible === "boolean") {
+      try { return obj.isVisible; } catch { /* fall through */ }
+    }
+    return game.user.isGM || !tokenDoc.hidden;
+  }
+
+  // Same shape as dnd5e's TargetsField.getDescriptors (not exported by the
+  // system), used to record the caught tokens as the usage card's targets.
+  function targetDescriptors(tokens) {
+    const out = [];
+    for (const tokenDoc of tokens) {
+      const tokenActor = tokenDoc.actor;
+      if (!tokenActor) continue;
+      let ac = null;
+      try {
+        const statuses = tokenActor.statuses;
+        if (!(statuses && typeof statuses.has === "function" && statuses.has("coverTotal"))) {
+          ac = tokenActor.system?.attributes?.ac?.value ?? null;
+        }
+      } catch { ac = null; }
+      out.push({
+        actor: tokenActor.uuid,
+        ac: Number.isFinite(ac) ? ac : null,
+        img: tokenDoc.texture?.src,
+        name: tokenDoc.name,
+        token: tokenDoc.uuid
+      });
+    }
+    return out;
+  }
+
+  // Compact tags for the picker: save DC / attack bonus, damage or healing at
+  // the spell's own level, and how much it scales with a higher-level slot.
+  function effectInfo(sp) {
+    const activity = activitiesOf(sp)[0];
+    if (!activity) return { tagsHtml: "", search: "", primary: null };
+    const scaled = scaledActivityFor(sp, activity, 0);
+    const tags = [];
+    const words = [];
+    const damages = damageLabels(scaled);
+
+    if (activity.type === "save" || activity.save) {
+      const info = saveInfo(activity);
+      if (info?.abilities.length) {
+        const abbr = info.abilities.map(abilityShort).join("/");
+        const full = info.abilities.map(abilityName).join(" or ");
+        tags.push(`<span class="wpn-tag wpn-tag-save" title="${esc(full)} saving throw${info.dc != null ? " against DC " + info.dc : ""}">${esc(abbr)} save${info.dc != null ? " · DC " + info.dc : ""}</span>`);
+        words.push(full, "save", "saving throw", ...info.abilities);
+      }
+    } else if (activity.type === "attack") {
+      const atk = attackInfo(scaled);
+      tags.push(`<span class="wpn-tag wpn-tag-atk">${esc((atk.kind ? atk.kind + " " : "") + "attack" + (atk.toHit ? " " + atk.toHit : ""))}</span>`);
+      words.push("attack", atk.kind, atk.toHit);
+    }
+
+    if (damages.length) {
+      const text = damages.join(" + ");
+      const cls = activity.type === "heal" ? "wpn-tag-heal" : "wpn-tag-dmg";
+      tags.push(`<span class="wpn-tag ${cls}">${esc(text)}</span>`);
+      words.push(text);
+    }
+
+    const up = upcastHint(sp, activity, damages);
+    if (up) {
+      tags.push(`<span class="wpn-tag wpn-tag-up" title="Scales when cast with a higher-level slot">↑ ${esc(up)}/slot</span>`);
+      words.push("upcast", "higher level", up);
+    }
+
+    const area = areaInfo(scaled);
+    if (area) {
+      tags.push(`<span class="wpn-tag wpn-tag-area" title="Area of effect: ${esc(area.text)}">${esc(area.text)}</span>`);
+      words.push(area.text, area.type, "area", "aoe", "template");
+    }
+
+    return { tagsHtml: tags.join(""), search: words.join(" "), primary: activity };
+  }
+
   function spellTags(sp, level) {
     const tags = [];
     const school = schoolText(sp);
@@ -367,6 +730,9 @@
     if (act) tags.push(`<span class="wpn-tag">${esc(act)}</span>`);
     const range = rangeText(sp);
     if (range) tags.push(`<span class="wpn-tag">${esc(range)}</span>`);
+
+    const effect = effectInfo(sp);
+    if (effect.tagsHtml) tags.push(effect.tagsHtml);
 
     const method = methodTag(sp, level);
     if (method) tags.push(`<span class="wpn-tag">${esc(method)}</span>`);
@@ -408,7 +774,7 @@
       const school = schoolText(sp);
       const act = activationText(sp);
       const range = rangeText(sp);
-      const search = [sp.name, school, act, range, groupTitle(level), ordinal(level)]
+      const search = [sp.name, school, act, range, groupTitle(level), ordinal(level), effectInfo(sp).search]
         .join(" ").toLowerCase();
       const unprepared = isUnprepared(sp, level);
 
@@ -569,47 +935,839 @@
   game.__wpnSpellFilter = filterSpellList;
   game.__wpnSpellEnter = castFirstVisible;
 
+  /* ----------------------------- cast dialog ------------------------------ */
+
+  if (!game.__wpnSpellChangeV1) {
+    game.__wpnSpellChangeV1 = true;
+    document.addEventListener("change", (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target || !target.matches?.(".wpn-cast select")) return;
+      game.__wpnCastChanged?.(target);
+    });
+  }
+
+  // Spell slots that can pay for this spell: regular slots of its level or
+  // higher, plus a Pact Magic slot when its level is high enough.
+  function slotOptionsFor(sp) {
+    const level = Number(sp?.system?.level) || 0;
+    const acts = activitiesOf(sp);
+    const usesSlot = level > 0 && acts.some((a) => a.requiresSpellSlot);
+    const result = { usesSlot, options: [] };
+    if (!usesSlot) return result;
+    try { if (sp.getFlag?.("dnd5e", "spellLevel")) return result; } catch { /* ignore */ }
+
+    const data = slotData();
+    const options = [];
+    for (let l = level; l <= 9; l++) {
+      const s = data["spell" + l];
+      if (!s || Number(s.max) <= 0) continue;
+      options.push({
+        key: "spell" + l, level: l,
+        value: Math.max(0, Number(s.value) || 0), max: Number(s.max) || 0, pact: false
+      });
+    }
+    const pact = data.pact;
+    const pactLevel = Number(pact?.level) || 0;
+    if (pact && Number(pact.max) > 0 && pactLevel >= level) {
+      options.push({
+        key: "pact", level: pactLevel,
+        value: Math.max(0, Number(pact.value) || 0), max: Number(pact.max) || 0, pact: true
+      });
+    }
+    options.sort((a, b) => (a.level - b.level) || (Number(a.pact) - Number(b.pact)));
+    // No slots at all: still let the spell be cast (after a warning) at its
+    // own level, without spending a slot.
+    if (!options.length) {
+      options.push({ key: "spell" + level, level, value: 0, max: 0, pact: false, missing: true });
+    }
+    result.options = options;
+    return result;
+  }
+
+  function slotOptionLabel(opt) {
+    if (opt.missing) return ordinal(opt.level) + " level (no slots left)";
+    const left = opt.value + "/" + opt.max;
+    const where = opt.pact ? "Pact Magic " + ordinal(opt.level) + " level" : ordinal(opt.level) + " level";
+    return where + " · " + left + (opt.max === 1 ? " slot" : " slots");
+  }
+
+  function castLine(icon, html) {
+    return `<div class="wpn-cast-line"><i class="fa-solid ${icon}" aria-hidden="true"></i><span>${html}</span></div>`;
+  }
+
+  function castCheckbox(name, checked, label, disabled) {
+    return `<label class="wpn-cast-opt${disabled ? " wpn-cast-opt-off" : ""}">`
+      + `<input type="checkbox" name="${name}"${checked ? " checked" : ""}${disabled ? " disabled" : ""} />`
+      + `<span>${label}</span></label>`;
+  }
+
+  function saveOutcomeText(info) {
+    if (!info) return "";
+    if (info.onSave === "half") return "half damage on a successful save";
+    if (info.onSave === "none") return "no damage on a successful save";
+    if (info.onSave === "full") return "full damage on a successful save";
+    return "";
+  }
+
+  // Targets row of the Cast dialog. Area spells target whoever is caught in the
+  // template placed after Cast, so pre-targeted tokens are only informational.
+  function targetsHtmlFor(targets, placeArea) {
+    const list = targets ?? [];
+    const names = list.map((t) => t.name || t.document?.name || "Unnamed");
+    const shown = names.slice(0, 12);
+    const more = names.length > shown.length ? `, +${names.length - shown.length} more` : "";
+    const icon = `<i class="fa-solid fa-crosshairs" aria-hidden="true"></i>`;
+    if (placeArea) {
+      if (!list.length) {
+        return `${icon}<span class="wpn-cast-targets-none">Area spell: after Cast you place the template on the map. Every creature caught inside becomes a target.</span>`;
+      }
+      return `${icon}<span>Area spell: after Cast you place the template on the map; the creatures caught inside become the targets (currently targeted: <strong>${esc(shown.join(", "))}${more}</strong>).</span>`;
+    }
+    if (list.length) {
+      return `${icon}<span>Targets (${list.length}): <strong>${esc(shown.join(", "))}${more}</strong></span>`;
+    }
+    return `${icon}<span class="wpn-cast-targets-none">No targets selected. Right-click a token and choose <em>Target</em> before casting to roll saves against it.</span>`;
+  }
+
+  function castHintText(placeArea) {
+    return placeArea
+      ? "You place the area on the map after Cast; the spell slot is spent when you confirm it."
+      : "The spell slot is spent when you click Cast.";
+  }
+
+  // Preview for the selected activity at the selected slot level. Returns the
+  // HTML for the effect box and the auto-roll checkboxes, plus whether the
+  // activity uses a spell slot.
+  function castPreview(sp, activity, slotOpt, targets, keep) {
+    const spellLevel = Number(sp.system?.level) || 0;
+    const useSlot = !!(slotOpt && activity.requiresSpellSlot);
+    const showLevel = !!(slotOpt && activity.requiresSpellSlot);
+    const scaling = useSlot ? Math.max(0, slotOpt.level - spellLevel) : 0;
+    const scaled = scaledActivityFor(sp, activity, scaling);
+    const damages = damageLabels(scaled);
+    const damageStr = damages.join(" + ");
+    const castLevel = useSlot ? slotOpt.level : spellLevel;
+    const nTargets = (targets ?? []).length;
+    const targetWord = nTargets === 1 ? "target" : "targets";
+    const type = activity.type;
+    const area = areaInfo(scaled);
+    const direct = DIRECT_ACTIVITY_TYPES.has(type);
+    // Area templates are placed by this macro for direct activities (save,
+    // attack, damage, heal); other activities place them in the system dialog.
+    const placeArea = !!area && direct && canPlaceArea();
+
+    let effectHtml = "";
+    let optionsHtml = "";
+
+    if (area) {
+      const note = placeArea
+        ? "Place it on the map after Cast; creatures caught inside become the targets."
+        : direct
+          ? templatePlacementApi()
+            ? "No map available to place it on; the cast uses your selected targets."
+            : "Placed by the system after Cast; the cast uses your selected targets."
+          : "Placed from the system's casting dialog.";
+      effectHtml += castLine("fa-bullseye", `Area: <strong>${esc(area.text)}</strong> — ${esc(note)}`);
+    }
+
+    if (type === "save" || activity.save) {
+      const info = saveInfo(activity);
+      const abs = info ? info.abilities.map(abilityName).join(" or ") : "";
+      if (info && info.abilities.length) {
+        effectHtml += castLine("fa-shield-halved",
+          `<strong>${esc(abs)} saving throw</strong> · DC <strong>${info.dc != null ? esc(info.dc) : "?"}</strong>`);
+      }
+      if (damageStr) {
+        const outcome = saveOutcomeText(info);
+        effectHtml += castLine("fa-burst",
+          `<strong>${esc(damageStr)}</strong> damage${outcome ? " · " + esc(outcome) : ""}`);
+      } else {
+        effectHtml += castLine("fa-burst", "No damage on this activity; the saving throw decides the effect.");
+      }
+      if (useSlot && castLevel > spellLevel) {
+        effectHtml += `<div class="wpn-cast-up">Upcast at ${esc(ordinal(castLevel))} level${damageStr ? ": rolls " + esc(damageStr) : ""}.</div>`;
+      }
+
+      const savesChecked = keep && typeof keep.rollSaves === "boolean" ? keep.rollSaves : CFG.autoRollSaves;
+      const dmgChecked = keep && typeof keep.rollDamage === "boolean" ? keep.rollDamage : CFG.autoRollDamage;
+      if (info && info.abilities.length === 1 && info.dc != null) {
+        const who = esc(abilityName(info.abilities[0]));
+        const saveLabel = placeArea
+          ? `Roll ${who} saving throws for each creature caught in the area (DC ${esc(info.dc)})`
+          : nTargets
+            ? `Roll ${who} saving ${nTargets === 1 ? "throw" : "throws"} for ${nTargets} ${targetWord} against DC ${esc(info.dc)}`
+            : `Roll ${who} saving throws against DC ${esc(info.dc)} (no targets selected)`;
+        optionsHtml += castCheckbox("rollSaves", savesChecked, saveLabel, nTargets === 0 && !placeArea);
+      } else if (info && info.abilities.length > 1) {
+        optionsHtml += `<p class="wpn-cast-note">This spell offers more than one saving throw — use the save button on the spell card.</p>`;
+      }
+      if (damages.length) {
+        optionsHtml += castCheckbox("rollDamage", dmgChecked,
+          `Roll ${esc(damageStr)} damage after the save${nTargets === 1 ? "" : "s"}`, false);
+      }
+    } else if (type === "attack") {
+      const atk = attackInfo(scaled);
+      effectHtml += castLine("fa-sword",
+        `${esc((atk.kind ? atk.kind + " " : "") + "spell attack")}${atk.toHit ? " <strong>" + esc(atk.toHit) + "</strong>" : ""}`
+        + (damageStr ? ` · <strong>${esc(damageStr)}</strong> damage` : ""));
+      const castNote = useSlot && castLevel > spellLevel
+        ? `The attack roll opens after Cast. The card's Damage button rolls ${esc(damageStr || "damage")} at the level cast (${esc(ordinal(castLevel))}).`
+        : "The attack roll opens after Cast; roll damage from the spell card.";
+      effectHtml += `<div class="wpn-cast-up">${castNote}</div>`;
+    } else if (type === "heal") {
+      effectHtml += castLine("fa-heart",
+        `Heals <strong>${esc(damageStr || "—")}</strong>${useSlot && castLevel > spellLevel ? " at " + esc(ordinal(castLevel)) + " level" : ""}`);
+      effectHtml += `<div class="wpn-cast-up">Healing is rolled automatically at the level cast.</div>`;
+    } else if (type === "damage") {
+      effectHtml += castLine("fa-burst",
+        `Deals <strong>${esc(damageStr || "—")}</strong>${useSlot && castLevel > spellLevel ? " at " + esc(ordinal(castLevel)) + " level" : ""}`);
+      effectHtml += `<div class="wpn-cast-up">Damage is rolled automatically at the level cast.</div>`;
+    } else {
+      effectHtml += castLine("fa-wand-magic-sparkles",
+        "No attack roll, saving throw, or damage. The system's casting dialog opens for this activity.");
+    }
+
+    // Some spells add targets or attacks when upcast instead of changing
+    // their damage formula (Magic Missile's darts, Scorching Ray's rays). Say
+    // so plainly instead of letting an unchanged formula look like a bug.
+    if (useSlot && castLevel > spellLevel && damageStr
+        && damageStr === damageLabels(scaledActivityFor(sp, activity, 0)).join(" + ")) {
+      effectHtml += `<div class="wpn-cast-up wpn-cast-warn">The ${type === "heal" ? "healing" : "damage"} roll (${esc(damageStr)}) is the same at ${esc(ordinal(castLevel))} level: this spell's data adds targets or attacks when upcast rather than changing the formula. Roll any extra missiles or rays separately.</div>`;
+    }
+
+    return {
+      effectHtml,
+      optionsHtml,
+      showLevel,
+      placeArea,
+      targetsHtml: targetsHtmlFor(targets, placeArea),
+      hint: castHintText(placeArea)
+    };
+  }
+
+  function refreshCastDialog(input) {
+    const state = game.__wpnCastState;
+    if (!state) return;
+    const root = rootOf(input);
+    if (!root) return;
+    const activityId = root.querySelector('select[name="activity"]')?.value || state.acts[0]?.id || "";
+    const activity = state.acts.find((a) => a.id === activityId) ?? state.acts[0];
+    if (!activity) return;
+    const levelKey = root.querySelector('select[name="level"]')?.value || null;
+    const slotOpt = state.slotInfo.options.find((o) => o.key === levelKey)
+      ?? state.slotInfo.options.find((o) => o.value > 0)
+      ?? state.slotInfo.options[0] ?? null;
+    const keep = {
+      rollSaves: root.querySelector('input[name="rollSaves"]')?.checked,
+      rollDamage: root.querySelector('input[name="rollDamage"]')?.checked
+    };
+    const view = castPreview(state.spell, activity, slotOpt, state.targets, keep);
+    const effectEl = root.querySelector(".wpn-cast-effect");
+    const optionsEl = root.querySelector(".wpn-cast-options");
+    const levelField = root.querySelector('[data-cast-field="level"]');
+    const targetsEl = root.querySelector(".wpn-cast-targets");
+    const hintEl = root.querySelector("[data-cast-hint-text]");
+    if (effectEl) effectEl.innerHTML = view.effectHtml;
+    if (optionsEl) {
+      optionsEl.innerHTML = view.optionsHtml;
+      optionsEl.hidden = !view.optionsHtml;
+    }
+    if (levelField) levelField.hidden = !view.showLevel;
+    if (targetsEl) targetsEl.innerHTML = view.targetsHtml;
+    if (hintEl) hintEl.textContent = view.hint;
+  }
+
+  function openCastDialog(content, title) {
+    const read = (root) => {
+      // HTMLFormElement has numeric indices for its controls, so only unwrap a
+      // jQuery object (v11 Dialog) and never index a form or dialog element.
+      const el = root?.querySelector ? root : (root?.[0] ?? root);
+      if (!el?.querySelector) return null;
+      return {
+        activityId: el.querySelector('select[name="activity"]')?.value || null,
+        slotKey: el.querySelector('select[name="level"]')?.value || null,
+        rollSaves: el.querySelector('input[name="rollSaves"]')?.checked === true,
+        rollDamage: el.querySelector('input[name="rollDamage"]')?.checked === true
+      };
+    };
+    const api = foundry.applications && foundry.applications.api;
+    const DV2 = api && api.DialogV2;
+
+    if (DV2 && typeof DV2.wait === "function") {
+      return DV2.wait({
+        window: { title, resizable: true },
+        position: { width: 560 },
+        content,
+        buttons: [
+          {
+            action: "wpn-cast-now",
+            label: "Cast",
+            default: true,
+            callback: function (event, button, dialog) {
+              return read(button?.form || dialog?.element || dialog);
+            }
+          },
+          { action: "cancel", label: "Cancel", callback: function () { return null; } }
+        ],
+        rejectClose: false
+      });
+    }
+
+    return new Promise((resolve) => {
+      new Dialog({
+        title,
+        content,
+        buttons: {
+          cast: { label: "Cast", callback: function (root) { resolve(read(root)); } },
+          cancel: { label: "Cancel", callback: function () { resolve(null); } }
+        },
+        default: "cast",
+        close: function () { resolve(null); },
+        render: function (html) {
+          html.find('select[name="activity"], select[name="level"]').trigger("focus");
+        }
+      }, {
+        classes: ["dialog", "wpn-spell-dialog", "wpn-cast-dialog"],
+        width: 560,
+        resizable: true
+      }).render(true);
+    });
+  }
+
+  async function chooseSpellCast(sp) {
+    const acts = activitiesOf(sp);
+    if (!acts.length) return null;
+
+    const spellLevel = Number(sp.system.level) || 0;
+    const slotInfo = slotOptionsFor(sp);
+    const targets = Array.from(game.user.targets ?? []);
+    const defaultSlot = slotInfo.options.find((o) => o.value > 0) ?? slotInfo.options[0] ?? null;
+    const activity = acts[0];
+    const view = castPreview(sp, activity, defaultSlot, targets, null);
+
+    // Shared dialog pieces
+    const metaParts = [];
+    metaParts.push(spellLevel === 0 ? "Cantrip" : ordinal(spellLevel) + "-level");
+    const school = schoolText(sp);
+    if (school) metaParts.push(school);
+    const act = activationText(sp);
+    if (act) metaParts.push(act);
+    const range = rangeText(sp);
+    if (range) metaParts.push(range);
+
+    const tagParts = [];
+    const method = methodTag(sp, spellLevel);
+    if (method) tagParts.push(`<span class="wpn-tag">${esc(method)}</span>`);
+    if (hasSpellProperty(sp, "concentration")) tagParts.push(`<span class="wpn-tag wpn-tag-warn">Concentration</span>`);
+    if (hasSpellProperty(sp, "ritual")) tagParts.push(`<span class="wpn-tag">Ritual</span>`);
+    if (isUnprepared(sp, spellLevel)) tagParts.push(`<span class="wpn-tag wpn-tag-warn">Unprepared</span>`);
+    if (noSlots(sp, spellLevel)) tagParts.push(`<span class="wpn-tag wpn-tag-bad">No slots</span>`);
+
+    const activityField = acts.length > 1 ? `
+        <label class="wpn-cast-field">
+          <span>Activity</span>
+          <select name="activity">
+            ${acts.map((a) => {
+              const label = a.name || titleCase(a.type || "use");
+              return `<option value="${esc(a.id)}">${esc(label)}</option>`;
+            }).join("")}
+          </select>
+        </label>` : "";
+
+    const levelField = slotInfo.usesSlot ? `
+        <label class="wpn-cast-field" data-cast-field="level"${view.showLevel ? "" : " hidden"}>
+          <span>Cast at level</span>
+          <select name="level">
+            ${slotInfo.options.map((o) => `<option value="${esc(o.key)}"${defaultSlot && o.key === defaultSlot.key ? " selected" : ""}>${esc(slotOptionLabel(o))}</option>`).join("")}
+          </select>
+        </label>` : "";
+
+    const fields = activityField || levelField
+      ? `<div class="wpn-cast-fields">${activityField}${levelField}</div>`
+      : "";
+
+    const content = `
+      <div class="wpn-cast wpn-cast-dialog">
+        <header class="wpn-cast-head">
+          <img class="wpn-spell-icon" src="${esc(sp.img || "icons/svg/daze.svg")}" alt="" />
+          <div>
+            <div class="wpn-cast-name">${esc(sp.name)}</div>
+            <div class="wpn-cast-meta">${esc(metaParts.join(" · "))}</div>
+          </div>
+        </header>
+        ${tagParts.length ? `<div class="wpn-cast-tags">${tagParts.join("")}</div>` : ""}
+        ${fields}
+        <div class="wpn-cast-effect">${view.effectHtml}</div>
+        <div class="wpn-cast-targets">${view.targetsHtml}</div>
+        <div class="wpn-cast-options"${view.optionsHtml ? "" : " hidden"}>${view.optionsHtml}</div>
+        <p class="wpn-spell-hint">
+          <i class="fa-solid fa-hand-pointer" aria-hidden="true"></i>
+          <span data-cast-hint-text>${esc(view.hint)}</span>
+        </p>
+      </div>`;
+
+    game.__wpnCastState = { spell: sp, acts, slotInfo, spellLevel, targets };
+    game.__wpnCastChanged = refreshCastDialog;
+    try {
+      const result = await openCastDialog(content, "Cast " + sp.name);
+      // DialogV2 resolves a Cancel button to its action string ("cancel")
+      // because null callbacks fall back to the action name.
+      return result && typeof result === "object" ? result : null;
+    } finally {
+      delete game.__wpnCastChanged;
+      game.__wpnCastState = null;
+    }
+  }
+
+  /* ------------------------------ resolution ------------------------------ */
+
+  // Resolve the targets recorded on the usage card. Unlinked tokens keep their
+  // synthetic actor because the token document is resolved first.
+  function targetsFromMessage(message) {
+    const out = [];
+    const seen = new Set();
+    for (const desc of message.system?.targets ?? []) {
+      const key = desc?.token ?? desc?.actor ?? null;
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      let tokenDoc = null;
+      let actor = null;
+      if (desc.token) {
+        try {
+          const doc = fromUuidSync(desc.token, { strict: false });
+          if (doc?.documentName === "Token") tokenDoc = doc;
+        } catch { /* ignore */ }
+      }
+      actor = tokenDoc?.actor ?? null;
+      if (!actor && desc.actor) {
+        try {
+          const doc = fromUuidSync(desc.actor, { strict: false });
+          if (doc?.documentName === "Actor") actor = doc;
+        } catch { /* ignore */ }
+      }
+      if (!actor) continue;
+      out.push({ tokenDoc, actor });
+    }
+    return out;
+  }
+
+  // Roll the spell's damage (or healing) with a scaled clone of the activity,
+  // linked to the usage card as origin so dnd5e's damage tray can match save
+  // outcomes and show half / no damage for successful saves. configure:false
+  // skips the extra roll dialog: the cast level was already chosen.
+  async function rollLinkedDamage(sp, activity, message, scaling) {
+    let damageActivity = null;
+    try { damageActivity = message.getAssociatedActivity?.({ scaled: true }) ?? null; } catch { /* ignore */ }
+    if (!damageActivity) damageActivity = scaledActivityFor(sp, activity, scaling);
+    if (!damageLabels(damageActivity).length || typeof damageActivity.rollDamage !== "function") return null;
+    const rolls = await damageActivity.rollDamage(
+      {},
+      { configure: false },
+      { data: { system: { targets: message.system.targets ?? [], origin: message.id } } }
+    );
+    const roll = Array.isArray(rolls) ? rolls[0] : rolls;
+    return roll ? { total: roll.total, formula: roll.formula } : null;
+  }
+
+  // Save spell: roll each target's saving throw against the caster's spell DC,
+  // then roll the spell's damage at the cast level. Both rolls are linked to
+  // the usage card (origin), so dnd5e's damage tray applies half / none to
+  // targets whose save succeeded.
+  async function resolveSaveSpell(sp, activity, message, opts) {
+    const save = saveInfo(activity);
+    const targets = targetsFromMessage(message);
+    const result = { saved: [], failed: [], skipped: 0, damage: null };
+    const ability = save?.abilities?.length === 1 ? save.abilities[0] : null;
+    const dc = save?.dc ?? null;
+
+    if (opts.rollSaves && ability && dc != null && targets.length) {
+      for (const { tokenDoc, actor } of targets) {
+        if (typeof actor.rollSavingThrow !== "function") { result.skipped += 1; continue; }
+        let speaker;
+        try { speaker = ChatMessage.getSpeaker({ actor, scene: tokenDoc?.parent ?? canvas?.scene ?? null, token: tokenDoc }); }
+        catch { speaker = ChatMessage.getSpeaker({ actor }); }
+        try {
+          const rolls = await actor.rollSavingThrow(
+            { ability, target: dc },
+            { configure: false },
+            {
+              data: {
+                flavor: abilityName(ability) + " Saving Throw · DC " + dc,
+                speaker,
+                system: { ...activity.messageSources, origin: message.id }
+              }
+            }
+          );
+          const roll = Array.isArray(rolls) ? rolls[0] : rolls;
+          if (!roll) { result.skipped += 1; continue; }
+          const passed = roll.isSuccess === true
+            || (roll.isSuccess === undefined && Number(roll.total) >= Number(dc));
+          const name = tokenDoc?.name ?? actor.name;
+          if (passed) result.saved.push(name);
+          else result.failed.push(name);
+        } catch (err) {
+          console.error("cast-spell | saving throw failed for " + (actor?.name ?? "target") + ":", err);
+          result.skipped += 1;
+        }
+      }
+    }
+
+    if (opts.rollDamage) {
+      try {
+        result.damage = await rollLinkedDamage(sp, activity, message, opts.scaling);
+      } catch (err) {
+        console.error("cast-spell | damage roll failed for " + sp.name + ":", err);
+        ui.notifications.error("Could not roll damage for " + sp.name + " - see the console.");
+      }
+    }
+
+    const parts = [];
+    if (opts.rollSaves && ability && dc != null) {
+      if (targets.length) {
+        const who = [];
+        if (result.saved.length) who.push("passed: " + result.saved.join(", "));
+        if (result.failed.length) who.push("failed: " + result.failed.join(", "));
+        parts.push("DC " + dc + " " + abilityName(ability) + " save — " + (who.join("; ") || "no saves rolled"));
+        if (result.skipped) parts.push(result.skipped + " save(s) skipped");
+      } else {
+        parts.push("DC " + dc + " " + abilityName(ability) + " save — " + (opts.area ? "no creatures in the area" : "no targets selected"));
+      }
+    }
+    if (result.damage) parts.push(result.damage.total + " damage (" + result.damage.formula + ")");
+    if (parts.length) {
+      ui.notifications.info(sp.name + (opts.castLevel ? " (" + ordinal(opts.castLevel) + " level)" : "") + ": " + parts.join(" · "));
+    }
+    return result;
+  }
+
+  /* --------------------------- area placement ----------------------------- */
+
+  // Floating "who is caught" hint and token outlines shown while the player
+  // moves the template preview over the map. Stops when stop() is called.
+  function startAreaPreview(activity) {
+    const area = areaInfo(activity);
+    const title = activity?.item?.name || activity?.name || "";
+    let tip = null;
+    let timer = 0;
+    let lastEvent = null;
+    const highlights = new Map();
+
+    const removeHighlight = (id) => {
+      const g = highlights.get(id);
+      if (!g) return;
+      highlights.delete(id);
+      try { g.parent?.removeChild(g); g.destroy(); } catch { /* ignore */ }
+    };
+
+    function clearHighlights() {
+      for (const id of Array.from(highlights.keys())) removeHighlight(id);
+    }
+
+    function addHighlight(tokenDoc) {
+      if (highlights.has(tokenDoc.id)) return;
+      const obj = tokenDoc.object;
+      if (!obj || typeof obj.addChild !== "function") return;
+      try {
+        const size = typeof obj.document?.getSize === "function" ? obj.document.getSize() : { width: 0, height: 0 };
+        const w = Number(obj.w) || size.width || 0;
+        const h = Number(obj.h) || size.height || 0;
+        if (!w || !h) return;
+        const g = new PIXI.Graphics();
+        if (g.eventMode !== undefined) g.eventMode = "none";
+        const pad = 3;
+        if (typeof g.lineStyle === "function") {
+          g.lineStyle(5, 0xffc857, 0.95);
+          g.drawRoundedRect(-pad, -pad, w + pad * 2, h + pad * 2, 10);
+        } else if (typeof g.roundRect === "function") {
+          g.roundRect(-pad, -pad, w + pad * 2, h + pad * 2, 10).stroke({ width: 5, color: 0xffc857, alpha: 0.95 });
+        } else {
+          return;
+        }
+        g.__wpnAreaHighlight = true;
+        obj.addChild(g);
+        highlights.set(tokenDoc.id, g);
+      } catch (err) {
+        console.debug("cast-spell | could not highlight a token:", err);
+      }
+    }
+
+    function update() {
+      const ctx = canvas?.regions?._placementContext;
+      const previewDoc = ctx?.preview?.document ?? null;
+      if (!previewDoc) {
+        clearHighlights();
+        if (tip) tip.hidden = true;
+        return;
+      }
+      let caught = [];
+      try {
+        caught = tokensInsideRegions([constrainedAreaDocument(previewDoc)], actor);
+      } catch { caught = []; }
+      const caughtIds = new Set(caught.map((t) => t.id));
+      for (const id of Array.from(highlights.keys())) {
+        if (!caughtIds.has(id)) removeHighlight(id);
+      }
+      for (const tokenDoc of caught) addHighlight(tokenDoc);
+
+      if (!tip) {
+        tip = document.createElement("div");
+        tip.className = "wpn-area-hint";
+        tip.hidden = true;
+        document.body.appendChild(tip);
+      }
+      if (lastEvent) {
+        const x = Math.min(Math.max(8, window.innerWidth - 340), Math.max(8, lastEvent.clientX + 18));
+        const y = Math.min(Math.max(8, window.innerHeight - 120), Math.max(8, lastEvent.clientY + 18));
+        tip.style.left = x + "px";
+        tip.style.top = y + "px";
+      }
+      const counts = new Map();
+      for (const tokenDoc of caught) counts.set(tokenDoc.name, (counts.get(tokenDoc.name) ?? 0) + 1);
+      const list = Array.from(counts.entries()).map(([n, c]) => (c > 1 ? `${n} ×${c}` : n)).join(", ");
+      tip.innerHTML = `<div class="wpn-area-hint-title">${esc(title)}${area ? ` <span>· ${esc(area.text)}</span>` : ""}</div>`
+        + `<div class="wpn-area-hint-list">${caught.length ? `Caught: <strong>${esc(list)}</strong>` : "No creatures caught"}</div>`
+        + `<div class="wpn-area-hint-foot">Left-click to place · Right-click to cancel</div>`;
+      tip.hidden = false;
+    }
+
+    function schedule() {
+      if (timer) return;
+      timer = window.setTimeout(() => { timer = 0; update(); }, 0);
+    }
+    function onPointerMove(event) { lastEvent = event; schedule(); }
+    function onPointerDown(event) { lastEvent = event; schedule(); window.setTimeout(schedule, 40); }
+
+    document.addEventListener("pointermove", onPointerMove, true);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    schedule();
+
+    return function stop() {
+      document.removeEventListener("pointermove", onPointerMove, true);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      if (timer) window.clearTimeout(timer);
+      timer = 0;
+      clearHighlights();
+      if (tip) { tip.remove(); tip = null; }
+    };
+  }
+
+  // Place the activity's area template through dnd5e's own TemplatePlacement
+  // API (the same call the system makes during activity.use) and collect the
+  // tokens caught in it. Returns { status: "placed", regions, tokens },
+  // { status: "cancelled" } or { status: "error" }.
+  async function placeAreaTemplate(sp, activity, scaled) {
+    const api = templatePlacementApi();
+    if (!api) return { status: "error" };
+    const stopPreview = startAreaPreview(activity);
+    try {
+      const regions = await api.fromActivity(scaled);
+      if (!regions || !regions.length) return { status: "cancelled" };
+      const tokens = tokensInsideRegions(regions, actor);
+      return { status: "placed", regions, tokens };
+    } catch (err) {
+      console.error("cast-spell | template placement failed for " + sp.name + ":", err);
+      ui.notifications.error("Could not place the area for " + sp.name + " - see the console.");
+      return { status: "error" };
+    } finally {
+      stopPreview();
+    }
+  }
+
+  // Make sure the usage card records exactly the creatures caught in the area,
+  // so the system's damage tray offers them and applies each target's own save
+  // outcome. The targets are already passed when the card is created; this is
+  // only a safety net.
+  async function syncUsageTargets(message, descriptors) {
+    if (!message?.id || !Array.isArray(descriptors)) return;
+    const have = (message.system?.targets ?? []).map((t) => t?.token ?? null);
+    const want = descriptors.map((t) => t?.token ?? null);
+    if (have.length === want.length && have.every((v, i) => v === want[i])) return;
+    try {
+      await message.update({ "system.targets": descriptors });
+    } catch (err) {
+      console.warn("cast-spell | could not update the usage card targets:", err);
+    }
+  }
+
+  async function castChosenSpell(sp, choice) {
+    const acts = activitiesOf(sp);
+    if (!acts.length) return legacyCast(sp);
+    const activity = acts.find((a) => a.id === choice?.activityId) ?? acts[0];
+    if (!activity) return;
+
+    const spellLevel = Number(sp.system?.level) || 0;
+    const slotInfo = slotOptionsFor(sp);
+    const slotOpt = slotInfo.options.find((o) => o.key === choice?.slotKey)
+      ?? slotInfo.options.find((o) => o.value > 0)
+      ?? slotInfo.options[0] ?? null;
+    const useSlot = !!(slotInfo.usesSlot && activity.requiresSpellSlot && slotOpt);
+    const spendSlot = useSlot && !slotOpt.missing && slotOpt.value > 0;
+    const scaling = useSlot ? Math.max(0, slotOpt.level - spellLevel) : 0;
+    const castLevel = useSlot ? slotOpt.level : spellLevel;
+    const direct = DIRECT_ACTIVITY_TYPES.has(activity.type);
+    const scaled = scaledActivityFor(sp, activity, scaling);
+    const area = areaInfo(scaled);
+
+    // dnd5e lets these casts through without asking; check with the player first.
+    const warnings = [];
+    if (isUnprepared(sp, spellLevel)) warnings.push("is not prepared");
+    if (useSlot && !spendSlot) {
+      warnings.push("has no " + ordinal(slotOpt.level) + "-level spell slot left");
+    } else if (usesSlots(sp, spellLevel) && !hasSlotFor(spellLevel)) {
+      warnings.push("has no spell slot left at its level or higher");
+    }
+    if (warnings.length) {
+      const ok = await confirmCast(
+        "Cast anyway?",
+        `<p><strong>${esc(sp.name)}</strong> ${esc(warnings.join(" and "))}. Cast it anyway?</p>`
+      );
+      if (!ok) return;
+    }
+
+    // Area template: place it through the system's TemplatePlacement API before
+    // the cast, so cancelling placement does not spend the slot. Direct
+    // activities then skip the system's own template prompt.
+    let placed = null;
+    if (direct && area && canPlaceArea()) {
+      placed = await placeAreaTemplate(sp, activity, scaled);
+      if (placed.status === "cancelled") {
+        ui.notifications.info(sp.name + " was not cast — no area was placed.");
+        return;
+      }
+    }
+    const areaPlaced = placed?.status === "placed";
+    const caughtDescriptors = areaPlaced ? targetDescriptors(placed.tokens) : null;
+
+    const usage = {};
+    if (useSlot) {
+      usage.spell = { slot: slotOpt.key };
+      usage.scaling = scaling;
+      // Casting without a slot left is a GM override: keep the chosen cast
+      // level for scaling, but do not try to spend a slot the actor lacks.
+      if (!spendSlot) usage.consume = { spellSlot: false };
+    }
+    if (direct && area && templatePlacementApi()) {
+      // The macro already placed the template (or there is no map to place it
+      // on); stop activity.use from prompting for a second one.
+      usage.create = { measuredTemplate: false };
+    }
+    // Damage and healing activities normally pop the system's roll dialog
+    // after the usage card. We roll the scaled damage/healing ourselves
+    // without that extra confirmation (attack rolls keep their dialog).
+    const autoFollowUp = activity.type === "damage" || activity.type === "heal";
+    if (autoFollowUp) usage.subsequentActions = false;
+
+    if (!direct) {
+      // Utility, summon, check, etc.: the system's own usage dialog covers any
+      // extra configuration; our chosen slot and scaling are already in usage.
+      if (typeof activity.use !== "function") return legacyCast(sp);
+      try {
+        await activity.use(usage, {}, {});
+      } catch (err) {
+        console.error(err);
+        ui.notifications.error("Could not cast " + sp.name + " - see the console.");
+      }
+      return;
+    }
+
+    let results;
+    try {
+      // configure:false skips the system usage dialog: the cast level was
+      // chosen in our dialog, and the complete usage config is passed above.
+      // The usage card records the creatures caught in the area as targets.
+      const messageConfig = caughtDescriptors
+        ? { data: { system: { targets: caughtDescriptors } } }
+        : {};
+      results = await activity.use(usage, { configure: false }, messageConfig);
+    } catch (err) {
+      console.error(err);
+      ui.notifications.error("Could not cast " + sp.name + " - see the console.");
+      return;
+    }
+
+    const message = results?.message;
+    if (!message || !message.id) return;
+    if (caughtDescriptors) await syncUsageTargets(message, caughtDescriptors);
+
+    if (activity.type === "save") {
+      await resolveSaveSpell(sp, activity, message, {
+        scaling,
+        castLevel,
+        area: areaPlaced,
+        rollSaves: choice?.rollSaves === true,
+        rollDamage: choice?.rollDamage === true
+      });
+    } else if (autoFollowUp) {
+      try {
+        const rolled = await rollLinkedDamage(sp, activity, message, scaling);
+        if (rolled) {
+          ui.notifications.info(
+            sp.name + (useSlot && castLevel !== spellLevel ? " (" + ordinal(castLevel) + " level)" : "")
+            + ": " + rolled.total + (activity.type === "heal" ? " healing" : " damage")
+            + " (" + rolled.formula + ")"
+          );
+        }
+      } catch (err) {
+        console.error("cast-spell | roll failed for " + sp.name + ":", err);
+        ui.notifications.error("Could not roll " + sp.name + " - see the console.");
+      }
+    }
+  }
+
+  async function legacyCast(sp) {
+    const spellLevel = Number(sp.system && sp.system.level) || 0;
+    const warnings = [];
+    if (isUnprepared(sp, spellLevel)) warnings.push("is not prepared");
+    if (noSlots(sp, spellLevel)) warnings.push("has no spell slot left at its level or higher");
+    if (warnings.length) {
+      const ok = await confirmCast(
+        "Cast anyway?",
+        `<p><strong>${esc(sp.name)}</strong> ${esc(warnings.join(" and "))}. Cast it anyway?</p>`
+      );
+      if (!ok) return;
+    }
+
+    // dnd5e 4.x changed Item5e#use to (config, dialog, message) and warns unless
+    // config.legacy is false; 5.x removed the legacy path, 2.x/3.x take
+    // (config, options). Only 4.x gets the flag.
+    const newer = (v) => (foundry.utils?.isNewerVersion
+      ? foundry.utils.isNewerVersion(game.system.version, v)
+      : parseFloat(game.system.version) > parseFloat(v));
+    const useConfig = newer("3.99") && !newer("4.99") ? { legacy: false } : {};
+
+    try {
+      if (typeof sp.use === "function") {
+        await sp.use(useConfig);
+      } else if (typeof sp.roll === "function") {
+        await sp.roll();
+      } else {
+        ui.notifications.warn("This spell cannot be used from a macro.");
+      }
+    } catch (err) {
+      console.error(err);
+      ui.notifications.error("Could not cast " + sp.name + " - see the console.");
+    }
+  }
+
   /* ------------------------------- picker -------------------------------- */
 
   const chosen = await pickSpell(content);
-  if (!chosen) return;
+  // DialogV2 resolves its Close button to the action string "cancel".
+  if (!chosen || chosen === "cancel") return;
 
   const spell = actor.items.get(chosen);
   if (!spell) return ui.notifications.warn("That spell is no longer on the actor.");
 
-  // dnd5e lets these casts through without asking; check with the player first.
-  const spellLevel = Number(spell.system && spell.system.level) || 0;
-  const warnings = [];
-  if (isUnprepared(spell, spellLevel)) warnings.push("is not prepared");
-  if (noSlots(spell, spellLevel)) warnings.push("has no spell slot left at its level or higher");
-  if (warnings.length) {
-    const ok = await confirmCast(
-      "Cast anyway?",
-      `<p><strong>${esc(spell.name)}</strong> ${esc(warnings.join(" and "))}. Cast it anyway?</p>`
-    );
-    if (!ok) return;
+  // Spells without activities (dnd5e 2.x/3.x or homebrew items) use the legacy
+  // system workflow; everything else goes through the Cast dialog.
+  if (!activitiesOf(spell).length) {
+    await legacyCast(spell);
+    return;
   }
 
-  // dnd5e 4.x changed Item5e#use to (config, dialog, message) and warns unless
-  // config.legacy is false; 5.x removed the legacy path, 2.x/3.x take
-  // (config, options). Only 4.x gets the flag.
-  const newer = (v) => (foundry.utils?.isNewerVersion
-    ? foundry.utils.isNewerVersion(game.system.version, v)
-    : parseFloat(game.system.version) > parseFloat(v));
-  const useConfig = newer("3.99") && !newer("4.99") ? { legacy: false } : {};
-
-  try {
-    if (typeof spell.use === "function") {
-      await spell.use(useConfig);
-    } else if (typeof spell.roll === "function") {
-      await spell.roll();
-    } else {
-      ui.notifications.warn("This spell cannot be used from a macro.");
-    }
-  } catch (err) {
-    console.error(err);
-    ui.notifications.error("Could not cast " + spell.name + " - see the console.");
-  }
+  const choice = await chooseSpellCast(spell);
+  if (!choice) return;
+  await castChosenSpell(spell, choice);
 
   // ---- yes/no confirmation (DialogV2 on v12+, classic Dialog on v11) ----
   async function confirmCast(title, html) {

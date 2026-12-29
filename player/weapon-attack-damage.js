@@ -44,6 +44,7 @@ if (game.system?.id !== "dnd5e") {
 const CFG = {
   onlyEquipped: false,         // true = list only equipped weapons
   requireTarget: false,        // true = refuse to roll unless a token is targeted
+  multiTarget: true,           // true = attack every targeted token; false = only the first
   autoApplyDamage: true,       // false = post the damage roll but do not apply it
   diceSoNice: true,            // false = suppress the 3D dice animation
   closeOnAttack: true,         // false = keep the weapon picker open for repeat attacks
@@ -455,8 +456,17 @@ const doubleDice = (formula) =>
 /* ------------------------------ chat ------------------------------------- */
 
 function chatData(base) {
-  const mode = game.settings.get("core", "rollMode");
-  return ChatMessage.applyRollMode ? ChatMessage.applyRollMode(base, mode) : base;
+  // v14 replaced roll modes with message visibility modes: applyMode applies
+  // the user's current mode itself. v11-v13 use applyRollMode(base, "core.rollMode").
+  if (typeof ChatMessage.applyMode === "function") return ChatMessage.applyMode(base);
+  if (typeof ChatMessage.applyRollMode !== "function") return base;
+  let mode = "publicroll";
+  try {
+    mode = game.settings.get("core", "rollMode") || "publicroll";
+  } catch {
+    /* setting renamed or missing: post publicly */
+  }
+  return ChatMessage.applyRollMode(base, mode);
 }
 
 // v11 only treats messages as rolls (roll-mode privacy, Dice So Nice detection)
@@ -563,6 +573,34 @@ const ST = {
     width: "100%", height: "auto", "min-height": "0", "margin-top": "8px", padding: "6px 8px",
     font: "inherit", "font-weight": "600", "line-height": "1.2", color: "inherit", cursor: "pointer",
     border: "1px solid rgba(122, 92, 46, .55)", "border-radius": "4px", background: "rgba(243, 230, 200, .55)"
+  }),
+  rows: css({ display: "flex", "flex-direction": "column", gap: "4px", "margin-top": "7px" }),
+  attackRow: (accent) => css({
+    display: "flex", "align-items": "center", gap: "8px", padding: "5px 7px",
+    "border-radius": "4px", background: "rgba(0, 0, 0, .04)", "border-left": `3px solid ${accent}`
+  }),
+  attackRowMain: css({ flex: "1 1 auto", "min-width": "0", display: "flex", "flex-direction": "column", gap: "1px" }),
+  attackRowName: css({
+    "font-weight": "700", "font-size": ".94em", overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap"
+  }),
+  attackRowDetail: css({
+    display: "flex", "flex-wrap": "wrap", "align-items": "baseline", gap: "5px",
+    "font-size": ".8em", opacity: ".8", "font-variant-numeric": "tabular-nums"
+  }),
+  rowTotal: (accent) => css({
+    "font-size": "1.3em", "font-weight": "700", "line-height": "1", color: accent, "font-variant-numeric": "tabular-nums"
+  }),
+  dmgBlock: (accent) => css({
+    "margin-top": "6px", padding: "6px 8px", "border-radius": "5px",
+    background: "rgba(0, 0, 0, .035)", "border-left": `3px solid ${accent}`
+  }),
+  dmgBlockHead: css({ display: "flex", "align-items": "baseline", "justify-content": "space-between", gap: "8px" }),
+  dmgBlockName: css({
+    "font-weight": "700", "font-size": ".94em", overflow: "hidden", "text-overflow": "ellipsis", "white-space": "nowrap"
+  }),
+  dmgBlockCrit: css({
+    "font-size": ".72em", "font-weight": "700", color: COLORS.crit, "margin-left": "5px",
+    "text-transform": "uppercase", "letter-spacing": ".04em"
   })
 };
 
@@ -692,11 +730,28 @@ async function animateAll(rolls, mode, speaker) {
 
 /* --------------------------- attack roll --------------------------------- */
 
+// Every token the user has targeted on the current scene, in targeting order.
+function targetInfos() {
+  const scene = canvas?.scene;
+  const tokens = [...(game.user.targets ?? [])].filter(
+    (t) => t?.document && (!scene || t.document.parent === scene)
+  );
+  return tokens.map((token) => {
+    const actor = token.actor ?? null;
+    const ac = Number(actor?.system?.attributes?.ac?.value ?? NaN);
+    return { token, actor, ac, hasAC: Number.isFinite(ac), uuid: token?.document?.uuid ?? "" };
+  });
+}
+
 function targetInfo() {
-  const token = [...(game.user.targets ?? [])][0] ?? null;
-  const actor = token?.actor ?? null;
-  const ac = Number(actor?.system?.attributes?.ac?.value ?? NaN);
-  return { token, actor, ac, hasAC: Number.isFinite(ac), uuid: token?.document?.uuid ?? "" };
+  return targetInfos()[0] ?? { token: null, actor: null, ac: NaN, hasAC: false, uuid: "" };
+}
+
+// The targets an attack uses. CFG.multiTarget false keeps the old behaviour of
+// using only the first targeted token.
+function activeTargets() {
+  const targets = targetInfos();
+  return CFG.multiTarget ? targets : targets.slice(0, 1);
 }
 
 /* ------------------------------ range ------------------------------------ */
@@ -901,6 +956,36 @@ function rangeText(range, ctx) {
   return `${parts.join(", ")} ${ctx.units}`;
 }
 
+// One range tag per weapon even with several targets: the single verdict when
+// every target agrees, otherwise counts per verdict ("In range ×2 · Out of
+// range ×1") and the worst state colours the row. The tooltip lists each target.
+function summarizeRangeVerdicts(range, entries) {
+  const list = entries.filter((e) => e.verdict);
+  if (!list.length) return null;
+  const order = ["ok", "disadv", "out"];
+  const groups = new Map();
+  for (const e of list) {
+    const state = e.verdict.state;
+    const g = groups.get(state) ?? { state, text: e.verdict.text, count: 0 };
+    g.count++;
+    groups.set(state, g);
+  }
+  const worst = ["out", "disadv", "ok"].find((s) => groups.has(s)) ?? list[0].verdict.state;
+  const text = groups.size === 1
+    ? list[0].verdict.text
+    : order.filter((s) => groups.has(s))
+      .map((s) => {
+        const g = groups.get(s);
+        return `${g.text.split(" · ")[0]} ×${g.count}`;
+      })
+      .join(" · ");
+  const tip = list.map((e) => {
+    const info = rangeText(range, e.ctx);
+    return `${e.token?.name ?? "Target"}: ${e.verdict.text}${info ? ` (${info})` : ""}`;
+  }).join("; ");
+  return { state: worst, text, tip };
+}
+
 async function buildAttackRoll(weapon) {
   const { parts, data } = attackParts(weapon);
   try {
@@ -912,21 +997,16 @@ async function buildAttackRoll(weapon) {
   }
 }
 
-// opts.slot: the action-economy slot this attack spends when it is not the
-// weapon's own ("reaction" for an opportunity attack). Stamped on the card as
-// flags.world.cmSlot for Combat master.
-async function rollAttack(actor, weapon, opts = {}) {
-  const { token: targetToken, ac, hasAC, uuid: targetUuid } = targetInfo();
-  if (CFG.requireTarget && !targetToken) {
-    return ui.notifications.warn("Target a token before attacking.");
-  }
-
+// One attack roll against one target (or no target: unresolved).
+async function resolveAttack(weapon, target) {
   const roll = await buildAttackRoll(weapon);
   const die = roll.dice?.[0];
   const d20 = die?.results?.find((r) => r.active !== false)?.result ?? die?.total ?? 0;
   const total = roll.total;
   const bonus = total - d20;
   const threshold = critThreshold(weapon);
+  const ac = target?.ac ?? NaN;
+  const hasAC = !!target?.hasAC;
 
   const crit = d20 >= threshold;
   const fumble = d20 === 1;
@@ -942,7 +1022,21 @@ async function rollAttack(actor, weapon, opts = {}) {
   // No AC means "unresolved": keep the card neutral instead of claiming a hit,
   // but a natural 20 / natural 1 is decided regardless of the target.
   const state = crit ? "wpn-crit" : fumble ? "wpn-miss" : !hasAC ? "" : hit ? "wpn-hit" : "wpn-miss";
+  return { roll, d20, total, bonus, hasAC, ac, crit, fumble, hit, verdict, state };
+}
+
+// opts.slot: the action-economy slot this attack spends when it is not the
+// weapon's own ("reaction" for an opportunity attack). Stamped on the card as
+// flags.world.cmSlot for Combat master.
+async function rollAttack(actor, weapon, opts = {}, target = targetInfo()) {
+  const targetToken = target?.token ?? null;
+  if (CFG.requireTarget && !targetToken) {
+    return ui.notifications.warn("Target a token before attacking.");
+  }
+
+  const { roll, d20, total, bonus, hasAC, ac, crit, hit, verdict, state } = await resolveAttack(weapon, target);
   const accent = accentFor(state);
+  const targetUuid = target?.uuid ?? "";
 
   const targetName = targetToken ? esc(targetToken.name) : "";
   const subtitle = targetName
@@ -985,6 +1079,116 @@ async function rollAttack(actor, weapon, opts = {}) {
       ...(opts.slot ? { world: { cmSlot: String(opts.slot) } } : {})
     }, animated)
   }));
+}
+
+/* --------------------------- multi-target attack -------------------------- */
+
+function multiAttackRowHtml(result, target) {
+  const accent = accentFor(result.state);
+  const name = esc(target?.token?.name ?? "Target");
+  const acText = result.hasAC && CFG.showTargetAC ? `<span>vs AC ${result.ac}</span>` : "";
+  const pillText = result.crit
+    ? "Crit"
+    : result.fumble
+      ? "Miss · nat 1"
+      : result.hasAC
+        ? (result.hit ? "Hit" : "Miss")
+        : "No AC";
+  return `
+      <div class="wpn-mt-row${result.crit ? " wpn-crit" : result.hit ? " wpn-hit" : " wpn-miss"}" style="${ST.attackRow(accent)}">
+        <span class="wpn-mt-rowmain" style="${ST.attackRowMain}">
+          <span class="wpn-mt-rowname" style="${ST.attackRowName}" title="${name}">${name}</span>
+          <span class="wpn-mt-rowdetail" style="${ST.attackRowDetail}">
+            <span class="wpn-die" style="${ST.die}">d20 ${result.d20}</span>
+            <span style="${ST.nowrap}" title="${esc(result.roll.formula)}">${signed(result.bonus)}</span>
+            ${acText}
+          </span>
+        </span>
+        <span class="wpn-mt-rowtotal" style="${ST.rowTotal(accent)}">${result.total}</span>
+        <span class="wpn-pill" style="${ST.pill(accent, result.state !== "")}">${pillText}</span>
+      </div>`;
+}
+
+// Several targets: roll one independent attack against each, one card. Every
+// hit target gets its own damage roll when Roll Damage is clicked.
+async function rollMultiAttack(actor, weapon, targets, opts = {}) {
+  if (CFG.requireTarget && !targets.length) {
+    return ui.notifications.warn("Target a token before attacking.");
+  }
+
+  const results = [];
+  for (const target of targets) results.push(await resolveAttack(weapon, target));
+
+  const hits = results.filter((r) => r.hit);
+  const crits = results.filter((r) => r.crit);
+  const misses = results.filter((r) => r.state === "wpn-miss");
+  const summaryState = crits.length
+    ? "wpn-crit"
+    : results.some((r) => r.state === "wpn-hit")
+      ? "wpn-hit"
+      : hits.length
+        ? ""
+        : "wpn-miss";
+  const accent = accentFor(summaryState);
+
+  let summary = crits.length
+    ? `${crits.length} crit${crits.length === 1 ? "" : "s"}`
+    : hits.length
+      ? `${hits.length} hit${hits.length === 1 ? "" : "s"}`
+      : "All miss";
+  const plainHits = hits.length - crits.length;
+  if (crits.length && plainHits > 0) summary += ` · ${plainHits} hit${plainHits === 1 ? "" : "s"}`;
+  if (misses.length && (crits.length || hits.length)) {
+    summary += ` · ${misses.length} miss${misses.length === 1 ? "" : "es"}`;
+  }
+
+  const damageLabel = hits.length === 1
+    ? `Roll Damage${hits[0].crit ? " (critical)" : ""}`
+    : `Roll Damage for ${hits.length} targets`;
+
+  const content = `
+    <div class="wpn-card wpn-multi" style="${ST.card(accent)}">
+      ${cardHead(
+        weapon,
+        `${esc(actor.name)} &rarr; ${results.length} targets`,
+        `<span class="wpn-pill" style="${ST.pill(accent, summaryState !== "")}">${summary}</span>`
+      )}
+      <div class="wpn-rows" style="${ST.rows}">
+        ${results.map((r, i) => multiAttackRowHtml(r, targets[i])).join("")}
+      </div>
+      ${hits.length ? `
+      <button type="button" class="wpn-dmg-btn" style="${ST.button}" data-multi="1">
+        <i class="fa-solid fa-dice-d20" aria-hidden="true"></i>
+        <span class="wpn-btn-label">${damageLabel}</span>
+      </button>` : ""}
+    </div>`;
+
+  const speaker = speakerFor(actor);
+  const animated = await animateAll(results.map((r) => r.roll), chatData({}), speaker);
+  await ChatMessage.create(messageData({
+    speaker,
+    content,
+    rolls: results.map((r) => r.roll),
+    flags: flagsFor({
+      "wpn-macro": {
+        kind: "attack",
+        actorRef: actorRef(actor),
+        itemId: weapon.id,
+        multi: true,
+        targets: results.map((r, i) => ({
+          targetUuid: targets[i]?.uuid ?? "",
+          hit: r.hit,
+          crit: r.crit
+        }))
+      },
+      ...(opts.slot ? { world: { cmSlot: String(opts.slot) } } : {})
+    }, animated)
+  }));
+}
+
+async function rollAttacks(actor, weapon, targets, opts = {}) {
+  if (targets.length > 1) return rollMultiAttack(actor, weapon, targets, opts);
+  return rollAttack(actor, weapon, opts, targets[0] ?? null);
 }
 
 /* -------------------------- damage + apply ------------------------------- */
@@ -1041,6 +1245,198 @@ const rewriteApplyBlock = (content, blockHtml) =>
     root.querySelector(".wpn-apply-btn")?.remove();
   });
 
+// Multi-target cards carry one status area per hit target.
+const setMultiStatusHtml = (content, index, html) =>
+  editContent(content, (root) => {
+    const el = root.querySelector(`.wpn-mt-status[data-target-index="${index}"]`);
+    if (el) el.innerHTML = html;
+  });
+
+const removeApplyButton = (content) =>
+  editContent(content, (root) => {
+    root.querySelector(".wpn-apply-btn")?.remove();
+  });
+
+const isPendingTarget = (t) => !t?.applied && !t?.skipped;
+
+const damagePartsHtml = (damages) => `
+  <div class="wpn-parts" style="${ST.parts}">
+    ${damages.map((d) => `
+      <span class="wpn-part" style="${ST.part}" title="${esc(d.formula)}">${d.value}${
+        d.type ? ` <span class="wpn-part-type" style="${ST.partType}">${esc(damageTypeLabel(d.type))}</span>` : ""
+      } <span class="wpn-part-formula" style="${ST.partFormula}">${esc(d.formula)}</span></span>`).join("")}
+  </div>`;
+
+function multiTargetStatus({ actor, total, applied, needsGM, missing }) {
+  if (missing || !actor) {
+    return statusBlock("bad", "fa-triangle-exclamation", "That target no longer exists.");
+  }
+  if (!CFG.autoApplyDamage) {
+    return statusBlock("muted", "fa-circle-info", "Automatic application is disabled.");
+  }
+  if (needsGM) {
+    return statusBlock(
+      "muted",
+      "fa-user-shield",
+      `<strong>${esc(actor.name)}</strong> is not yours to change. A GM can apply this damage.`,
+      "wpn-status-needs-gm"
+    );
+  }
+  if (applied) {
+    return statusBlock(
+      "ok",
+      "fa-circle-check",
+      `Applied <strong>${total}</strong> to <strong>${esc(actor.name)}</strong>.`
+    ) + hpBar(actor);
+  }
+  return statusBlock(
+    "bad",
+    "fa-triangle-exclamation",
+    `Could not apply damage to <strong>${esc(actor.name)}</strong> (permission?).`
+  );
+}
+
+// GM-side of a multi-target damage card: apply every pending target in one
+// click. Each target is claimed in the flags before its damage is applied, so
+// a reload or second click can never apply the same target twice.
+async function applyMultiDamageCard(btn, message, data) {
+  const labelEl = btn.querySelector(".wpn-btn-label") ?? btn;
+  const originalText = labelEl.textContent;
+  const reset = () => {
+    btn.disabled = false;
+    labelEl.textContent = originalText;
+  };
+
+  const targets = data.targets.map((t) => ({ ...t }));
+  const pendingIdx = targets.map((t, i) => (isPendingTarget(t) ? i : -1)).filter((i) => i >= 0);
+  if (!pendingIdx.length) {
+    ui.notifications.warn("That damage was already applied.");
+    btn.disabled = true;
+    return;
+  }
+
+  // The card was written by a player; only trust numbers backed by its dice.
+  const allDamages = targets.flatMap((t) => sanitizeDamages(t.damages));
+  const rollTotals = (message.rolls ?? []).map((r) => Math.max(0, Math.floor(Number(r?.total) || 0)));
+  const matches = allDamages.length > 0
+    && allDamages.length === rollTotals.length
+    && allDamages.every((d, i) => d.value === rollTotals[i]);
+  if (!matches) {
+    ui.notifications.error("The damage on this card does not match its dice; not applied.");
+    return;
+  }
+
+  const author = message.author ?? message.user ?? null;
+  const attacker = resolveActor(data.actorRef);
+  if (attacker && author && !attacker.testUserPermission?.(author, "OWNER")) {
+    ui.notifications.error("The author of this card does not own the attacker; not applied.");
+    return;
+  }
+
+  const claimed = targets;
+  const now = Date.now();
+  const plans = pendingIdx.map((i) => {
+    const damages = sanitizeDamages(claimed[i].damages);
+    const total = damages.reduce((sum, d) => sum + d.value, 0);
+    claimed[i].applied = { at: now, by: game.user.id, total };
+    return { i, damages, total, actor: resolveActor(claimed[i].targetUuid) };
+  });
+
+  btn.disabled = true;
+  labelEl.textContent = "Applying…";
+
+  // Claim the targets first so a second click (or reload) cannot apply again.
+  const original = String(message.content ?? "");
+  let claimedContent = original;
+  for (const plan of plans) {
+    claimedContent = setMultiStatusHtml(
+      claimedContent,
+      plan.i,
+      statusBlock("muted", "fa-hourglass-half", "Applying&hellip;")
+    );
+  }
+  try {
+    await message.update({ content: claimedContent, "flags.wpn-macro.targets": claimed });
+  } catch (err) {
+    console.warn("wpn-macro | could not mark the damage card:", err);
+    ui.notifications.error(`Damage not applied: ${errText(err)}`);
+    reset();
+    return;
+  }
+
+  const outcomes = [];
+  for (const plan of plans) {
+    if (!plan.actor) {
+      outcomes.push({ plan, ok: false, missing: true, error: null });
+      continue;
+    }
+    const result = await applyDamageTo(plan.actor, plan.damages, plan.total);
+    outcomes.push({ plan, ok: result.applied, missing: false, error: result.error });
+  }
+
+  let content = claimedContent;
+  let appliedCount = 0;
+  const finishedAt = Date.now();
+  for (const out of outcomes) {
+    const { plan } = out;
+    if (out.ok) {
+      appliedCount++;
+      content = setMultiStatusHtml(
+        content,
+        plan.i,
+        statusBlock(
+          "ok",
+          "fa-circle-check",
+          `Applied <strong>${plan.total}</strong> to <strong>${esc(plan.actor.name)}</strong>.`
+        ) + hpBar(plan.actor)
+      );
+    } else if (out.missing) {
+      delete claimed[plan.i].applied;
+      claimed[plan.i].skipped = { at: finishedAt, by: game.user.id, reason: "missing" };
+      content = setMultiStatusHtml(
+        content,
+        plan.i,
+        statusBlock("bad", "fa-triangle-exclamation", "That target no longer exists.")
+      );
+      ui.notifications.error("A target no longer exists; its damage was not applied.");
+    } else {
+      delete claimed[plan.i].applied;
+      content = setMultiStatusHtml(
+        content,
+        plan.i,
+        statusBlock(
+          "bad",
+          "fa-triangle-exclamation",
+          `Could not apply damage to <strong>${esc(plan.actor.name)}</strong> (permission?).`
+        )
+      );
+      ui.notifications.error(`Damage not applied to ${esc(plan.actor.name)}: ${errText(out.error)}`);
+    }
+  }
+
+  const remaining = claimed.filter((t) => isPendingTarget(t)).length;
+  if (remaining === 0) {
+    content = removeApplyButton(content);
+  } else {
+    content = editContent(content, (root) => {
+      const lbl = root.querySelector(".wpn-apply-btn .wpn-btn-label");
+      if (lbl) lbl.textContent = `Apply damage to ${remaining} target${remaining === 1 ? "" : "s"}`;
+    });
+  }
+
+  try {
+    await message.update({ content, "flags.wpn-macro.targets": claimed });
+  } catch (err) {
+    console.warn("wpn-macro | could not update the damage card:", err);
+    reset();
+    return;
+  }
+
+  if (appliedCount) {
+    ui.notifications.info(`Applied damage to ${appliedCount} target${appliedCount === 1 ? "" : "s"}.`);
+  }
+}
+
 // GM-side of the handoff: apply the numbers already rolled by the player.
 async function handleApplyButton(btn) {
   const labelEl = btn.querySelector(".wpn-btn-label") ?? btn;
@@ -1066,6 +1462,7 @@ async function handleApplyButton(btn) {
     ui.notifications.error(LEGACY_CARD);
     return;
   }
+  if (Array.isArray(data.targets)) return applyMultiDamageCard(btn, message, data);
 
   // Applying twice would double the damage, and chat cards survive reloads.
   if (data.applied) {
@@ -1168,6 +1565,7 @@ async function handleDamageButton(btn) {
     btn.disabled = true;
     return;
   }
+  if (Array.isArray(data.targets)) return handleMultiDamageButton(btn, message, data);
 
   const actor = resolveActor(data.actorRef);
   const weapon = weaponById(actor, data.itemId);
@@ -1339,6 +1737,201 @@ async function handleDamageButton(btn) {
   }
 }
 
+// Roll Damage for a multi-target attack: one independent damage roll per hit
+// target (criticals doubled for the targets that crit), then one card listing
+// every target. Targets the roller owns are applied at once; the others wait
+// for the active GM's Apply button, exactly like a single-target damage card.
+async function handleMultiDamageButton(btn, message, data) {
+  const labelEl = btn.querySelector(".wpn-btn-label") ?? btn;
+  const originalText = labelEl.textContent;
+  const reset = () => {
+    btn.disabled = false;
+    labelEl.textContent = originalText;
+  };
+
+  const actor = resolveActor(data.actorRef);
+  const weapon = weaponById(actor, data.itemId);
+  if (!actor || !weapon) {
+    ui.notifications.error("That actor or weapon no longer exists.");
+    return;
+  }
+  if (!actor.isOwner) {
+    ui.notifications.warn(`Only an owner of ${esc(actor.name)} can roll this damage.`);
+    return;
+  }
+  if (message.canUserModify && !message.canUserModify(game.user, "update")) {
+    ui.notifications.warn("Only the player who rolled the attack, or a GM, can roll its damage.");
+    return;
+  }
+
+  const hitTargets = data.targets.filter((t) => t?.hit);
+  if (!hitTargets.length) {
+    ui.notifications.warn("This attack hit no targets.");
+    btn.disabled = true;
+    return;
+  }
+
+  const { parts, critBonus } = damageParts(weapon);
+  if (!parts.length) {
+    ui.notifications.error(`${esc(weapon.name)} has no damage formula.`);
+    return;
+  }
+
+  btn.disabled = true;
+  labelEl.textContent = "Rolling…";
+
+  // Claim the attack first: a reload or a second client cannot roll it again.
+  const original = String(message.content ?? "");
+  try {
+    await message.update({
+      content: markDamageRolled(original),
+      "flags.wpn-macro.damageRolled": { at: Date.now(), by: game.user.id }
+    });
+  } catch (err) {
+    console.warn("wpn-macro | could not mark the attack card:", err);
+    ui.notifications.error(`Damage not rolled: ${errText(err)}`);
+    reset();
+    return;
+  }
+  const unclaim = async () => {
+    try {
+      await message.update({ content: original, "flags.wpn-macro.-=damageRolled": null });
+    } catch (err) {
+      console.error("wpn-macro | could not roll back damageRolled:", err);
+    }
+  };
+
+  try {
+    const rolled = [];
+    const rolls = [];
+    for (const target of hitTargets) {
+      const crit = target.crit === true;
+      const damages = [];
+      for (const [i, part] of parts.entries()) {
+        let formula = crit ? doubleDice(part.formula) : part.formula;
+        if (crit && i === 0 && critBonus) formula = `${formula} + ${critBonus}`;
+        let roll;
+        try {
+          roll = await evaluateRoll(new Roll(formula));
+        } catch (err) {
+          console.warn("wpn-macro | bad damage formula:", formula, err);
+          continue;
+        }
+        // Damage never goes below 0 (a negative part would heal in applyDamage).
+        damages.push({
+          value: Math.max(0, Math.floor(roll.total)),
+          type: part.type,
+          formula: roll.formula,
+          properties: part.properties ?? []
+        });
+        rolls.push(roll);
+      }
+      if (!damages.length) {
+        ui.notifications.error(`${esc(weapon.name)} could not be rolled.`);
+        await unclaim();
+        return;
+      }
+      rolled.push({
+        targetUuid: target.targetUuid ?? "",
+        crit,
+        damages,
+        total: damages.reduce((sum, d) => sum + d.value, 0)
+      });
+    }
+
+    const speaker = speakerFor(actor);
+    const mode = chatData({});
+    const animated = await animateAll(rolls, mode, speaker);   // 3D dice first, then the result card
+
+    const wpnTargets = [];
+    const blocks = [];
+    let needsGMCount = 0;
+    let failure = null;
+
+    for (const [index, t] of rolled.entries()) {
+      const targetActor = resolveActor(t.targetUuid);
+
+      let applied = false;
+      let needsGM = false;
+      if (targetActor && CFG.autoApplyDamage) {
+        if (!canApplyTo(targetActor)) {
+          // Roll stands; a GM finishes the job from the card.
+          needsGM = true;
+          needsGMCount++;
+        } else {
+          const result = await applyDamageTo(targetActor, t.damages, t.total);
+          applied = result.applied;
+          if (!result.applied) failure = result.error;
+        }
+      }
+
+      wpnTargets.push({
+        targetUuid: t.targetUuid,
+        crit: t.crit,
+        damages: t.damages,
+        total: t.total,
+        ...(applied ? { applied: { at: Date.now(), by: game.user.id, total: t.total } } : {})
+      });
+
+      const status = multiTargetStatus({
+        actor: targetActor,
+        total: t.total,
+        applied,
+        needsGM,
+        missing: !targetActor
+      });
+      const accent = t.crit ? COLORS.crit : COLORS.accent;
+      blocks.push(`
+        <div class="wpn-mt-dmg" style="${ST.dmgBlock(accent)}">
+          <div class="wpn-mt-dmg-head" style="${ST.dmgBlockHead}">
+            <span class="wpn-mt-dmg-name" style="${ST.dmgBlockName}">${esc(targetActor?.name ?? "Target")}${
+              t.crit ? `<span class="wpn-mt-crit" style="${ST.dmgBlockCrit}">critical</span>` : ""
+            }</span>
+            <span class="wpn-mt-dmg-total" style="${ST.rowTotal(accent)}">${t.total}</span>
+          </div>
+          ${damagePartsHtml(t.damages)}
+          <div class="wpn-mt-status" data-target-index="${index}">${status}</div>
+        </div>`);
+    }
+
+    const anyCrit = rolled.some((t) => t.crit);
+    const accent = anyCrit ? COLORS.crit : COLORS.accent;
+    const n = rolled.length;
+
+    const wpnFlags = {
+      kind: "damage",
+      actorRef: actorRef(actor),
+      itemId: weapon.id,
+      attackMessage: message.id,
+      multi: true,
+      targets: wpnTargets
+    };
+
+    await ChatMessage.create(messageData({
+      speaker,
+      content: `
+        <div class="wpn-card wpn-multi" style="${ST.card(accent)}">
+          ${cardHead(weapon, `Damage &middot; ${esc(actor.name)} &rarr; ${n} target${n === 1 ? "" : "s"}`)}
+          ${blocks.join("")}
+          ${needsGMCount ? `
+          <button type="button" class="wpn-dmg-btn wpn-apply-btn" style="${ST.button}"
+            data-apply="1" data-multi="1"
+            title="Only the active GM can apply this damage">
+            <i class="fa-solid fa-user-shield" aria-hidden="true"></i>
+            <span class="wpn-btn-label">Apply damage to ${needsGMCount} target${needsGMCount === 1 ? "" : "s"}</span>
+          </button>` : ""}
+        </div>`,
+      rolls,
+      flags: flagsFor({ "wpn-macro": wpnFlags }, animated)
+    }));
+
+    if (failure) ui.notifications.error(`Damage not applied: ${errText(failure)}`);
+  } catch (err) {
+    await unclaim();
+    throw err;
+  }
+}
+
 /* --------------------------- weapon picker ------------------------------- */
 
 function closeDialogFor(el) {
@@ -1360,14 +1953,15 @@ async function handleWeaponRow(btn) {
   if (!actor || !weapon) {
     return ui.notifications.error("That actor or weapon no longer exists.");
   }
-  if (CFG.requireTarget && ![...(game.user.targets ?? [])].length) {
+  const targets = activeTargets();
+  if (CFG.requireTarget && !targets.length) {
     return ui.notifications.warn("Target a token before attacking.");
   }
 
   btn.dataset.busy = "1";
   try {
     if (CFG.closeOnAttack) closeDialogFor(btn);
-    await rollAttack(actor, weapon, { slot: btn.dataset.cmSlot || "" });
+    await rollAttacks(actor, weapon, targets, { slot: btn.dataset.cmSlot || "" });
   } finally {
     delete btn.dataset.busy;
   }
@@ -1464,7 +2058,7 @@ if (cmHint) {
   delete cmHint.slot;
 }
 if (presetWeapon?.type === "weapon") {
-  await rollAttack(actor, presetWeapon, { slot: presetSlot });
+  await rollAttacks(actor, presetWeapon, activeTargets(), { slot: presetSlot });
   return;
 }
 
@@ -1484,19 +2078,30 @@ if (!weapons.length) {
   return ui.notifications.warn(`${esc(actor.name)} has no weapons.`);
 }
 
-const { token: targetToken, ac, hasAC } = targetInfo();
-const rangeCtx = rangeContext(actor, targetToken);
+const targets = activeTargets();
+const targetEntries = targets.map((t) => ({ ...t, ctx: rangeContext(actor, t.token) }));
+const singleCtx = targetEntries[0]?.ctx ?? null;
 
-const distanceBadge = rangeCtx
+const distanceBadgeFor = (ctx) => ctx
   ? ` <span class="wpn-ac" title="Distance between the closest squares">${
-      Math.round(rangeCtx.distance * 10) / 10} ${esc(rangeCtx.units)}</span>`
+      Math.round(ctx.distance * 10) / 10} ${esc(ctx.units)}</span>`
   : "";
 
-const targetRow = targetToken
-  ? `<span class="wpn-target"><i class="fa-solid fa-crosshairs" aria-hidden="true"></i>
-       ${esc(targetToken.name)}${hasAC && CFG.showTargetAC ? ` <span class="wpn-ac">AC ${ac}</span>` : ""}${distanceBadge}</span>`
-  : `<span class="wpn-target wpn-target-none"><i class="fa-solid fa-crosshairs" aria-hidden="true"></i>
-       No target selected &mdash; hit/miss cannot be determined</span>`;
+const targetChip = (t, ctx) => `
+        <span class="wpn-target-chip" title="${esc(t.token.name)}">${esc(t.token.name)}${
+          t.hasAC && CFG.showTargetAC ? ` <span class="wpn-ac">AC ${t.ac}</span>` : ""
+        }${distanceBadgeFor(ctx)}</span>`;
+
+const targetRow = targets.length === 0
+  ? `<span class="wpn-target wpn-target-none"><i class="fa-solid fa-crosshairs" aria-hidden="true"></i>
+       No target selected &mdash; hit/miss cannot be determined</span>`
+  : targets.length === 1
+    ? `<span class="wpn-target"><i class="fa-solid fa-crosshairs" aria-hidden="true"></i>
+       ${esc(targets[0].token.name)}${targets[0].hasAC && CFG.showTargetAC ? ` <span class="wpn-ac">AC ${targets[0].ac}</span>` : ""}${distanceBadgeFor(singleCtx)}</span>`
+    : `<span class="wpn-target wpn-target-many"><i class="fa-solid fa-crosshairs" aria-hidden="true"></i>
+       <span class="wpn-target-count">Targets (${targets.length})</span>${
+         targets.map((t, i) => targetChip(t, targetEntries[i].ctx)).join("")
+       }</span>`;
 
 const attackerRef = actorRef(actor);
 
@@ -1505,12 +2110,15 @@ const rows = weapons.map((w) => {
   const type = parts[0]?.type ?? "";
   const stowed = w.system?.equipped === false && !alwaysAvailableWeapon(w);
   const range = weaponRange(w);
-  const verdict = rangeVerdict(range, rangeCtx);
-  const rangeTag = verdict
-    ? `<span class="wpn-tag wpn-tag-${verdict.state}" title="${esc(rangeText(range, rangeCtx))}">${esc(verdict.text)}</span>`
+  const summary = summarizeRangeVerdicts(
+    range,
+    targetEntries.map((e) => ({ token: e.token, ctx: e.ctx, verdict: rangeVerdict(range, e.ctx) }))
+  );
+  const rangeTag = summary
+    ? `<span class="wpn-tag wpn-tag-${summary.state}" title="${esc(summary.tip)}">${esc(summary.text)}</span>`
     : "";
   return `
-    <button type="button" class="wpn-row${stowed ? " wpn-stowed" : ""}${verdict ? ` wpn-range-${verdict.state}` : ""}"
+    <button type="button" class="wpn-row${stowed ? " wpn-stowed" : ""}${summary ? ` wpn-range-${summary.state}` : ""}"
             data-actor-ref="${esc(attackerRef)}" data-weapon-id="${esc(w.id)}"
             data-cm-slot="${esc(presetSlot)}">
       <img class="wpn-icon" src="${esc(weaponIcon(w))}" alt="" />
@@ -1557,6 +2165,16 @@ const dialogStyle = `
   .wpn-target { display: inline-flex; align-items: center; gap: 5px; opacity: .8; }
   .wpn-target i { opacity: .7; }
   .wpn-target-none { color: #b42318; opacity: 1; }
+  .wpn-target-many {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 4px;
+    max-height: 72px; overflow-y: auto; opacity: 1;
+  }
+  .wpn-target-many > i { opacity: .7; }
+  .wpn-target-count { font-weight: 700; margin-right: 1px; }
+  .wpn-target-chip {
+    display: inline-flex; align-items: center; gap: 4px; max-width: 100%;
+    padding: 1px 6px; border-radius: 3px; background: rgba(0, 0, 0, .06);
+  }
   .wpn-ac {
     padding: 0 5px; border-radius: 3px; background: rgba(0, 0, 0, .07);
     font-weight: 600; font-variant-numeric: tabular-nums;
@@ -1640,7 +2258,9 @@ const dialogContent = `
       <div class="wpn-list">${rows}</div>
       <p class="wpn-hint">
         <i class="fa-solid fa-hand-pointer" aria-hidden="true"></i>
-        Pick a weapon to roll the attack.
+        ${targets.length > 1
+          ? `Pick a weapon to roll one attack against each of the ${targets.length} targets.`
+          : "Pick a weapon to roll the attack."}
       </p>
     </div>`;
 

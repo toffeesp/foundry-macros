@@ -23,13 +23,15 @@ https://github.com/OWNER/REPO/releases/latest/download/module.json
    *Installed*, or *Installed (differs from bundle)*.
 4. Leave **Let players run the player macros** checked, then click **Install**.
 
-Macros are created in the **Foundry Macros** macro folder. Existing macros are
-found by name, so a macro you renamed to one of the accepted names counts as
-installed.
+Macros are filed into separate macro folders: **Player**, **Starfinder**,
+**Puzzle**, and **GM**. Existing macros are found by name, so a macro you
+renamed to one of the accepted names counts as installed. An update moves
+existing bundled macros into their folder and removes an emptied old
+**Foundry Macros** or **Combat master** folder.
 
 After installing, drag the macros you want onto the hotbar. Combat master's
-*Attack*, *Cast*, *Save*, and *Target* tiles launch the installed macros
-automatically.
+*Attack*, *Cast*, *Save*, and *Target* buttons launch the installed macros
+automatically (the Target panel has *Pick target* and *Pick multiple*).
 
 ## Updating
 

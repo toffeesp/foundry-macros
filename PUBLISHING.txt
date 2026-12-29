@@ -79,7 +79,8 @@ Paste:
   https://github.com/YOUR-NAME/foundry-macros/releases/latest/download/module.json
 
 Then enable "Foundry Macros" in Manage Modules and log in as the active GM.
-Confirm the install dialog. Macros are created in the "Foundry Macros" folder.
+Confirm the install dialog. Macros are created in separate "Player",
+"Starfinder", "Puzzle", and "GM" folders in the macro directory.
 
 Installing from a folder instead
 --------------------------------

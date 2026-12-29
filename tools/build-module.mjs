@@ -29,6 +29,9 @@ const norm = (s) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
 for (const m of MACROS) {
   if (keys.has(m.key)) throw new Error(`Duplicate macro key: ${m.key}`);
   keys.add(m.key);
+  if (typeof m.folder !== "string" || !m.folder.trim()) {
+    throw new Error(`Macro ${m.key} has no folder name.`);
+  }
 
   const own = new Set();
   for (const name of [m.name, ...m.aliases]) {
@@ -46,8 +49,10 @@ const entries = MACROS.map((m) => {
   return { ...m, hash, command };
 });
 
+// The folder name is part of the hash so a changed folder assignment makes
+// existing worlds prompt for an update and move their macros.
 const bundleHash = createHash("sha1")
-  .update(entries.map((e) => e.hash).join(""))
+  .update(entries.map((e) => `${e.folder}\0${e.hash}`).join(""))
   .digest("hex")
   .slice(0, 12);
 
@@ -90,6 +95,7 @@ const manifest = [
     key: e.key,
     name: e.name,
     aliases: e.aliases,
+    folder: e.folder,
     img: e.img,
     players: e.players,
     hash: e.hash
