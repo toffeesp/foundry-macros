@@ -36,10 +36,15 @@
 //     (or none) on a successful one
 //   • Attack spells open the attack roll dialog, then the card's Damage button
 //     rolls the spell's damage at the level it was cast
+//   • Multi-projectile attack spells (Scorching Ray's rays, Eldritch Blast's
+//     beams) split the projectiles across targets. Each projectile makes its
+//     own attack roll; every hit rolls damage automatically, and a critical
+//     hit rolls the damage dice twice
 //   • Multi-projectile damage spells (Magic Missile) split their darts between
-//     the targeted creatures as evenly as possible (first targets take any
-//     remainder) and roll each target's share on its own linked damage card;
-//     a single target takes every dart. The Cast dialog previews the split
+//     the targeted creatures. With two or more targets the Cast dialog lets you
+//     choose how many each one takes (default: even split, first targets take
+//     any remainder); each share is rolled on its own linked damage card. One
+//     target takes every dart, and with none selected the darts roll together
 //   • Asks for confirmation before casting an unprepared spell or a spell with
 //     no slot left at its level or higher
 //   • Works on dnd5e v2 to v6+ (legacy item.use() fallback for old spells)
@@ -310,6 +315,59 @@
     .wpn-cast-opt input { margin-top: .2em; flex: 0 0 auto; }
     .wpn-cast-opt-off { opacity: .55; }
     .wpn-cast-note { margin: 0; font-size: .85em; opacity: .72; }
+
+    /* Manual projectile allocation (Magic Missile darts; reusable for rays). */
+    .wpn-cast-alloc {
+      display: flex; flex-direction: column; gap: 4px;
+      margin-top: 2px; padding-top: 6px;
+      border-top: 1px solid rgba(0, 0, 0, .1);
+      font-size: .92em; color: inherit;
+    }
+    .wpn-cast-alloc-head {
+      display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+      font-weight: 600;
+    }
+    .wpn-cast-alloc-total {
+      font-variant-numeric: tabular-nums; font-weight: 600; opacity: .8;
+    }
+    .wpn-cast-alloc-list {
+      display: flex; flex-direction: column; gap: 3px;
+      max-height: 11em; overflow-y: auto;
+    }
+    .wpn-cast-alloc-row {
+      display: flex; align-items: center; gap: 6px; min-width: 0;
+    }
+    .wpn-cast-alloc-name {
+      flex: 1 1 auto; min-width: 0;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .wpn-cast .wpn-cast-alloc-step,
+    .wpn-cast .wpn-cast-alloc-reset {
+      height: auto; min-height: 0; line-height: 1;
+      font-family: inherit; font-weight: 600; color: inherit; cursor: pointer;
+      background: rgba(0, 0, 0, .06);
+      border: 1px solid rgba(0, 0, 0, .18); border-radius: 4px;
+    }
+    .wpn-cast .wpn-cast-alloc-step:hover,
+    .wpn-cast .wpn-cast-alloc-reset:hover { background: rgba(0, 0, 0, .12); }
+    .wpn-cast .wpn-cast-alloc-step {
+      flex: 0 0 1.8em; width: 1.8em; padding: 0;
+      font-size: 1em; text-align: center;
+    }
+    .wpn-cast .wpn-cast-alloc-reset {
+      margin-left: auto; padding: 3px 7px; font-size: .85em;
+    }
+    .wpn-cast .wpn-cast-alloc-num {
+      flex: 0 0 3.4em; width: 3.4em; max-width: 3.4em;
+      height: 1.8em; min-height: 0; padding: 0 2px;
+      text-align: center; font: inherit; color: inherit;
+      background: rgba(0, 0, 0, .05);
+      border: 1px solid rgba(0, 0, 0, .18); border-radius: 4px;
+    }
+    .wpn-cast .wpn-cast-alloc-num:focus {
+      border-color: #7a5c2e; outline: none;
+      box-shadow: 0 0 0 2px rgba(122, 92, 46, .18);
+    }
 
     /* Live "caught in the area" hint shown while placing a template. */
     .wpn-area-hint {
@@ -1128,6 +1186,32 @@
     });
   }
 
+  // Allocation stepper / reset clicks and number-input edits. Registered once
+  // per page load; the handlers are looked up on `game` at event time so a
+  // re-run of the macro swaps in new behaviour without stacking listeners.
+  // Scoped to `.wpn-cast` so other dialogs and macros are left alone. Input
+  // events bubble from both DialogV2 and the v11 classic Dialog.
+  if (!game.__wpnSpellAllocV1) {
+    game.__wpnSpellAllocV1 = true;
+    document.addEventListener("click", (event) => {
+      const raw = event.target;
+      const target = raw instanceof Element ? raw : raw?.parentElement;
+      if (!target) return;
+      const button = target.closest("button[data-cast-alloc-step], button[data-cast-alloc-reset]");
+      if (!button || !button.closest(".wpn-cast")) return;
+      event.preventDefault();
+      game.__wpnCastAllocClick?.(button);
+    });
+    const onAllocField = (event) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target || !target.matches?.("input[data-cast-alloc]")) return;
+      if (!target.closest(".wpn-cast")) return;
+      game.__wpnCastAllocInput?.(target, event.type === "change");
+    };
+    document.addEventListener("input", onAllocField);
+    document.addEventListener("change", onAllocField);
+  }
+
   // Spell slots that can pay for this spell: regular slots of its level or
   // higher, plus a Pact Magic slot when its level is high enough.
   function slotOptionsFor(sp) {
@@ -1219,15 +1303,54 @@
 
   /* --------------------------- multi-hit spells --------------------------- */
 
-  // Damage spells that fire several projectiles which can be spread over
-  // several targets (Magic Missile's darts), so their damage has to be split
-  // between the targets instead of applying one roll to all of them. The 2024
-  // spell data carries the count as a labelled formula in the description,
-  // e.g. `[[2 + @item.level]]{... darts}`; legacy / imported data has no
-  // formula, so known spells also have a fallback count below.
+  // Spells that fire several projectiles which can be spread over several
+  // targets. Damage spells (Magic Missile's darts) split one damage roll per
+  // target. Attack spells (Scorching Ray's rays, Eldritch Blast's beams) roll
+  // one attack per projectile, then one damage card per target for the hits.
+  // The Cast dialog defaults to an even split; with two or more targets the
+  // player can move projectiles between them. The 2024 spell data carries the
+  // count as a labelled formula in the description, e.g.
+  // `[[2 + @item.level]]{... darts}`; legacy / imported data has no formula,
+  // so known spells also have a fallback count below.
   const MULTI_HIT_SPELLS = [
-    { test: /magic missile/i, noun: "dart", count: ({ castLevel }) => 2 + castLevel }
+    { test: /magic missile/i, noun: "dart", count: ({ castLevel }) => 2 + castLevel },
+    // Base spell is 2nd level: 3 rays, plus one ray per slot level above that.
+    { test: /scorching[- ]ray/i, noun: "ray", count: ({ castLevel }) => (Number(castLevel) || 0) + 1 },
+    // 1 beam below 5th, 2 at 5–10, 3 at 11–16, 4 at 17+. Same brackets as the
+    // 2024 formula floor((level + 1) / 6) + 1.
+    { test: /eldritch[- ]blast/i, noun: "beam", count: ({ level }) => eldritchBlastBeams(level) }
   ];
+
+  function eldritchBlastBeams(level) {
+    const n = Number(level);
+    if (!Number.isFinite(n) || n < 5) return 1;
+    if (n < 11) return 2;
+    if (n < 17) return 3;
+    return 4;
+  }
+
+  // Character level for cantrip beam counts. The actor's sheet wins; roll data
+  // from the scaled clone is the fallback (the same @details.level the 2024
+  // inline formula uses).
+  function casterLevel(sp, rollData) {
+    const fromActor = Number(sp?.actor?.system?.details?.level);
+    if (Number.isFinite(fromActor) && fromActor > 0) return fromActor;
+    const fromRoll = Number(rollData?.details?.level);
+    if (Number.isFinite(fromRoll) && fromRoll > 0) return fromRoll;
+    return 1;
+  }
+
+  // True when this client can roll one configured attack per projectile and
+  // post native damage cards from the usage message. Older dnd5e keeps the
+  // system's single attack dialog.
+  function multiAttackSupported(activity) {
+    const proto = CONFIG.ChatMessage?.documentClass?.prototype
+      ?? (typeof ChatMessage !== "undefined" && ChatMessage.prototype)
+      ?? null;
+    return typeof activity?.rollAttack === "function"
+      && typeof CONFIG.Dice?.D20Roll?.buildConfigure === "function"
+      && typeof proto?.getAssociatedActivity === "function";
+  }
 
   // Labelled inline formula from the spell description whose label mentions
   // darts, rays or beams: `[[2 + @item.level]]{Level ... darts}`. Returns
@@ -1257,12 +1380,13 @@
     return null;
   }
 
-  // Number of projectiles a damage spell fires at the chosen level:
-  // { count, noun, plural } or null. Only damage activities without an area
-  // template qualify (an area template decides who is hit; attack spells keep
-  // the system's attack-roll flow).
+  // Number of projectiles a spell fires at the chosen level:
+  // { count, noun, plural, kind } or null. `kind` is the activity type
+  // ("damage" or "attack"). Area templates are skipped — the template decides
+  // who is caught — and so are activities with no damage roll.
   function multiHitInfo(sp, activity, scaling, castLevel) {
-    if (!sp || !activity || activity.type !== "damage") return null;
+    if (!sp || !activity) return null;
+    if (activity.type !== "damage" && activity.type !== "attack") return null;
     if (activity.target?.template?.type) return null;
     if (!damageLabels(activity).length) return null;
     const entry = MULTI_HIT_SPELLS.find((e) => e.test.test(`${sp.system?.identifier ?? ""} ${sp.name ?? ""}`));
@@ -1274,20 +1398,128 @@
     const inline = inlineInstanceFormula(source, rollData);
     const noun = entry?.noun ?? inline?.noun ?? "hit";
     let count = inline?.count ?? null;
-    if (entry) count ??= entry.count({ castLevel, scaling });
+    if (entry && count == null) {
+      count = entry.count({ castLevel, scaling, level: casterLevel(sp, rollData) });
+    }
     if (!Number.isFinite(count) || count < 1) return null;
-    return { count, noun, plural: count === 1 ? noun : noun + "s" };
+    return { count, noun, plural: count === 1 ? noun : noun + "s", kind: activity.type };
   }
 
-  // Split `count` projectiles as evenly as possible across the targets; the
-  // first targets take any remainder. No targets means one share holding all
-  // of them (rolled together without a target).
-  function splitAcrossTargets(count, targets) {
+  // An allocation is an array of non-negative integers, one per target, summing
+  // to the projectile count. Damage spells and multi-projectile attack spells
+  // both use it.
+
+  // Even split as a plain array. The first entries take any remainder — the
+  // same rule splitAcrossTargets has always used.
+  function evenAllocation(count, n) {
+    const size = Math.max(0, Math.floor(Number(n)) || 0);
+    if (!size) return [];
+    const total = Number.isFinite(Number(count)) ? Number(count) : 0;
+    const base = Math.floor(total / size);
+    const extra = total % size;
+    return Array.from({ length: size }, (_, index) => base + (index < extra ? 1 : 0));
+  }
+
+  // True when `allocation` is one non-negative integer per slot and sums to count.
+  function allocationValid(allocation, count, n) {
+    if (!Array.isArray(allocation) || allocation.length !== n || n < 1) return false;
+    if (!Number.isFinite(Number(count))) return false;
+    let sum = 0;
+    for (const value of allocation) {
+      if (!Number.isInteger(value) || value < 0) return false;
+      sum += value;
+    }
+    return sum === count;
+  }
+
+  // Next index after `index`, wrapping, that satisfies `pred`. Never returns
+  // `index` itself; -1 when nothing else matches.
+  function nextAllocIndex(allocation, index, pred) {
+    const n = allocation.length;
+    for (let step = 1; step < n; step++) {
+      const j = (index + step) % n;
+      if (pred(allocation[j], j)) return j;
+    }
+    return -1;
+  }
+
+  // Copy of `allocation` with target `index` nudged by +1 or -1, borrowing or
+  // giving a projectile so the sum stays the same.
+  //   +1: take 1 from the next target after index that still has some (no-op
+  //       when every projectile is already on index).
+  //   -1: if index has any, give 1 to the next target after index.
+  function stepAllocation(allocation, index, delta) {
+    const next = allocation.slice();
+    const n = next.length;
+    if (!Number.isInteger(index) || index < 0 || index >= n) return next;
+    if (delta > 0) {
+      const donor = nextAllocIndex(next, index, (value) => value > 0);
+      if (donor < 0) return next;
+      next[index] += 1;
+      next[donor] -= 1;
+      return next;
+    }
+    if (delta < 0) {
+      if (next[index] <= 0) return next;
+      next[index] -= 1;
+      next[(index + 1) % n] += 1;
+    }
+    return next;
+  }
+
+  // Set target `index` toward `value` (clamped to [0, count]). An increase
+  // takes the difference from later targets that still have projectiles,
+  // wrapping and draining the nearest first (the same rule as repeated +).
+  // A decrease hands the difference to the later targets one each, round-robin,
+  // skipping index itself. The result always sums to `count`.
+  function applyAllocationValue(allocation, index, value, count) {
+    const next = allocation.slice();
+    const n = next.length;
+    if (!Number.isInteger(index) || index < 0 || index >= n) return next;
+    const total = Number.isFinite(Number(count)) ? Number(count) : next.reduce((sum, v) => sum + v, 0);
+    let clamped = Math.floor(Number(value));
+    if (!Number.isFinite(clamped)) return next;
+    clamped = Math.max(0, Math.min(total, clamped));
+    if (clamped === next[index]) return next;
+    if (clamped > next[index]) {
+      let need = clamped - next[index];
+      while (need > 0) {
+        const donor = nextAllocIndex(next, index, (v) => v > 0);
+        if (donor < 0) break;
+        next[donor] -= 1;
+        next[index] += 1;
+        need -= 1;
+      }
+      return next;
+    }
+    let give = next[index] - clamped;
+    next[index] = clamped;
+    if (n < 2) {
+      next[index] += give;
+      return next;
+    }
+    let cursor = index;
+    while (give > 0) {
+      cursor = (cursor + 1) % n;
+      if (cursor === index) continue;
+      next[cursor] += 1;
+      give -= 1;
+    }
+    return next;
+  }
+
+  // Split `count` projectiles across the targets. `allocation`, when it is one
+  // non-negative integer per target and sums to `count`, is used as-is;
+  // otherwise the projectiles are split evenly and the first targets take any
+  // remainder. No targets means one share holding all of them (rolled together
+  // without a target).
+  function splitAcrossTargets(count, targets, allocation) {
     const list = targets ?? [];
     if (!list.length) return [{ target: null, count }];
-    const base = Math.floor(count / list.length);
-    const extra = count % list.length;
-    return list.map((target, index) => ({ target, count: base + (index < extra ? 1 : 0) }));
+    const counts = allocationValid(allocation, count, list.length)
+      ? allocation
+      : evenAllocation(count, list.length);
+    return list.map((target, index) => ({ target, count: counts[index] }));
   }
 
   // "1d4 + 1 Force" for two hits -> "2d4 + 2 Force". Formulas that are not a
@@ -1315,9 +1547,64 @@
     return Array.from({ length: count }, () => `(${part})`).join(" + ");
   }
 
+  // Scale one damage-config part for `hits` projectiles of which `crits` are
+  // critical. Dice are rolled once per hit and again for each crit (dnd5e's
+  // default critical doubles dice, not modifiers); flat bonuses apply once per
+  // hit. `crits === 0` is exactly multiplyDamagePart, so Magic Missile's
+  // "2d4 + 2" style formulas stay unchanged.
+  function multiplyDamagePartForHits(part, hits, crits = 0) {
+    const n = Math.max(0, Math.floor(Number(hits)) || 0);
+    const extra = Math.max(0, Math.floor(Number(crits)) || 0);
+    if (!extra) return multiplyDamagePart(part, n);
+    if (n < 1) return part;
+    const simple = String(part).match(/^(\d*)d(\d+)(?:\s*([+-])\s*(\d+))?$/i);
+    if (simple) {
+      const dice = (simple[1] === "" ? 1 : Number(simple[1])) * (n + extra);
+      const flat = simple[4] ? Number(simple[4]) * n : 0;
+      return `${dice}d${simple[2]}${flat ? (simple[3] === "-" ? " - " : " + ") + flat : ""}`;
+    }
+    return scaleMixedDamagePart(part, n, extra);
+  }
+
+  // Formulas multiplyDamagePart cannot rewrite as one dice term plus a flat
+  // number ("1d10 + @mod", "2d6kh1"). Dice scale by hits + crits; a die with
+  // keep/drop modifiers is repeated so the modifier still applies to each
+  // copy. Numbers and @terms are modifiers and scale by hits only.
+  function scaleMixedDamagePart(part, hits, crits) {
+    const diceMult = hits + crits;
+    const held = [];
+    let next = String(part).replace(
+      /(^|[^\w.@])(\d*)d(\d+)((?:[a-z]+[<>=]*\d*)*)/gi,
+      (full, pre, count, faces, mods) => {
+        const dieN = count === "" ? 1 : Number(count);
+        // Letters, not digits: the flat-number pass below must not rewrite the
+        // placeholder (or the hit-count inserted into an @term).
+        const token = `\u0000${String.fromCharCode(65 + held.length)}\u0000`;
+        if (mods) {
+          const one = `${dieN}d${faces}${mods}`;
+          held.push(`(${Array.from({ length: diceMult }, () => one).join(" + ")})`);
+        } else {
+          held.push(`${dieN * diceMult}d${faces}`);
+        }
+        return pre + token;
+      }
+    );
+    if (!held.length) {
+      if (hits === 1) return part;
+      return Array.from({ length: hits }, () => `(${part})`).join(" + ");
+    }
+    if (hits !== 1) {
+      next = next.replace(/\d+/g, (num) => String(Number(num) * hits));
+      next = next.replace(/@([A-Za-z_][\w.]*)/g, (_, name) => `(${hits} * @${name})`);
+    }
+    return next.replace(/\u0000([A-Z])\u0000/g, (_, id) => held[id.charCodeAt(0) - 65]);
+  }
+
   // Note under the damage line in the Cast dialog: how the projectiles are
-  // split across the currently targeted tokens.
-  function splitPreviewHtml(multi, damages, targets) {
+  // split across the currently targeted tokens. A valid `allocation` overrides
+  // the even split; the 0- and 1-target wording is unchanged, and an even
+  // allocation keeps the original sentence.
+  function splitPreviewHtml(multi, damages, targets, allocation) {
     const label = damages[0] ?? "damage";
     const list = targets ?? [];
     const nameOf = (t) => t?.name || t?.document?.name || "Unnamed";
@@ -1328,7 +1615,7 @@
     if (list.length === 1) {
       return `${head} at ${esc(nameOf(list[0]))}: <strong>${esc(multiplyDamageLabel(label, multi.count))}</strong>. Damage is rolled automatically.`;
     }
-    const shares = splitAcrossTargets(multi.count, list);
+    const shares = splitAcrossTargets(multi.count, list, allocation);
     const parts = shares.map(({ target, count }) => (count > 0
       ? `${esc(nameOf(target))} ×${count} (${esc(multiplyDamageLabel(label, count))})`
       : `${esc(nameOf(target))} ×0`));
@@ -1337,6 +1624,63 @@
       ? ` ${unused === 1 ? "One target gets" : unused + " targets get"} no ${esc(multi.noun)}; target fewer creatures to hit each one.`
       : "";
     return `Split across ${list.length} targets: ${parts.join(", ")}.${note} Each target's share is rolled on its own damage card.`;
+  }
+
+  // Same layout as the damage split note, for rays / beams: each projectile
+  // attacks on its own, and hits roll damage (crits roll extra dice).
+  function attackSplitPreviewHtml(multi, targets, allocation) {
+    const list = targets ?? [];
+    const nameOf = (t) => t?.name || t?.document?.name || "Unnamed";
+    const head = `<strong>${multi.count} ${esc(multi.plural)}</strong>`;
+    const noun = esc(multi.noun);
+    if (!list.length) {
+      return `${head} and no targets selected: the attack rolls are made without a target; damage is rolled once for the hits.`;
+    }
+    if (list.length === 1) {
+      return `${head} at ${esc(nameOf(list[0]))}: each ${noun} makes its own attack roll and hits roll damage automatically.`;
+    }
+    const shares = splitAcrossTargets(multi.count, list, allocation);
+    const parts = shares.map(({ target, count }) => `${esc(nameOf(target))} ×${count}`);
+    const unused = shares.filter((s) => s.count === 0).length;
+    const unusedNote = unused
+      ? ` ${unused === 1 ? "One target gets" : unused + " targets get"} no ${noun}.`
+      : "";
+    return `${head} split across ${list.length} targets: ${parts.join(", ")}.${unusedNote} Each ${noun} makes its own attack roll; every hit rolls its damage automatically, critical hits roll extra dice.`;
+  }
+
+  // Live allocation refresh: attack spells use the attack wording, everything
+  // else keeps the damage split sentence.
+  function projectilePreviewHtml(multi, damages, targets, allocation) {
+    if (multi?.kind === "attack") return attackSplitPreviewHtml(multi, targets, allocation);
+    return splitPreviewHtml(multi, damages, targets, allocation);
+  }
+
+  // One row per target for choosing how many projectiles each one receives.
+  // `allocation` must already be one integer per target summing to multi.count.
+  // Names are escaped; buttons are type="button" so they never submit the dialog.
+  function allocationEditorHtml(multi, targets, allocation) {
+    const list = targets ?? [];
+    const count = multi.count;
+    const noun = multi.count === 1 ? titleCase(multi.noun) : titleCase(multi.noun) + "s";
+    const rows = list.map((target, index) => {
+      const name = target?.name || target?.document?.name || "Unnamed";
+      const value = allocation[index] ?? 0;
+      return `<div class="wpn-cast-alloc-row">`
+        + `<span class="wpn-cast-alloc-name">${esc(name)}</span>`
+        + `<button type="button" class="wpn-cast-alloc-step" data-cast-alloc="${index}" data-cast-alloc-step="-1" aria-label="${esc("Fewer " + multi.noun + "s for " + name)}">−</button>`
+        + `<input type="number" class="wpn-cast-alloc-num" min="0" max="${count}" step="1" inputmode="numeric" value="${value}" data-cast-alloc="${index}" aria-label="${esc(noun + " for " + name)}" />`
+        + `<button type="button" class="wpn-cast-alloc-step" data-cast-alloc="${index}" data-cast-alloc-step="1" aria-label="${esc("More " + multi.noun + "s for " + name)}">+</button>`
+        + `</div>`;
+    }).join("");
+    const sum = allocation.reduce((total, n) => total + n, 0);
+    return `<div class="wpn-cast-alloc" data-cast-alloc-editor data-cast-alloc-count="${count}" data-cast-alloc-values="${allocation.join(",")}">`
+      + `<div class="wpn-cast-alloc-head">`
+      + `<span>${esc(noun)} per target</span>`
+      + `<span class="wpn-cast-alloc-total" data-cast-alloc-total>${sum} / ${count}</span>`
+      + `<button type="button" class="wpn-cast-alloc-reset" data-cast-alloc-reset>Even split</button>`
+      + `</div>`
+      + `<div class="wpn-cast-alloc-list">${rows}</div>`
+      + `</div>`;
   }
 
   // Preview for the selected activity at the selected slot level. Returns the
@@ -1356,7 +1700,9 @@
     const type = activity.type;
     const area = areaInfo(scaled);
     const direct = DIRECT_ACTIVITY_TYPES.has(type);
-    const splitDamage = multiHitInfo(sp, activity, scaling, castLevel);
+    const multi = multiHitInfo(sp, activity, scaling, castLevel);
+    const splitDamage = multi?.kind === "damage" ? multi : null;
+    const multiAttack = multi?.kind === "attack" && multiAttackSupported(scaled) ? multi : null;
     // Area templates are placed by this macro for direct activities (save,
     // attack, damage, heal); other activities place them in the system dialog.
     const placeArea = !!area && direct && canPlaceArea();
@@ -1412,13 +1758,29 @@
       }
     } else if (type === "attack") {
       const atk = attackInfo(scaled);
+      const perHit = multiAttack
+        ? ` per ${esc(multiAttack.noun)} · <strong>${multiAttack.count} ${esc(multiAttack.plural)}</strong>`
+        : "";
       effectHtml += castLine("fa-sword",
         `${esc((atk.kind ? atk.kind + " " : "") + "spell attack")}${atk.toHit ? " <strong>" + esc(atk.toHit) + "</strong>" : ""}`
-        + (damageStr ? ` · <strong>${esc(damageStr)}</strong> damage` : ""));
-      const castNote = useSlot && castLevel > spellLevel
-        ? `The attack roll opens after Cast. The card's Damage button rolls ${esc(damageStr || "damage")} at the level cast (${esc(ordinal(castLevel))}).`
-        : "The attack roll opens after Cast; roll damage from the spell card.";
-      effectHtml += `<div class="wpn-cast-up">${castNote}</div>`;
+        + (damageStr ? ` · <strong>${esc(damageStr)}</strong> damage${perHit}` : (perHit ? ` ·${perHit}` : "")));
+      if (multiAttack) {
+        const n = (targets ?? []).length;
+        // Same editor rules as the damage split: 2+ targets, and a kept
+        // allocation only when it still sums to this projectile count.
+        const alloc = n >= 2 && multiAttack.count >= 1
+          ? (allocationValid(keep?.allocation, multiAttack.count, n)
+            ? keep.allocation.slice()
+            : evenAllocation(multiAttack.count, n))
+          : null;
+        effectHtml += `<div class="wpn-cast-up" data-cast-split-preview>${attackSplitPreviewHtml(multiAttack, targets, alloc)}</div>`;
+        if (alloc) effectHtml += allocationEditorHtml(multiAttack, targets, alloc);
+      } else {
+        const castNote = useSlot && castLevel > spellLevel
+          ? `The attack roll opens after Cast. The card's Damage button rolls ${esc(damageStr || "damage")} at the level cast (${esc(ordinal(castLevel))}).`
+          : "The attack roll opens after Cast; roll damage from the spell card.";
+        effectHtml += `<div class="wpn-cast-up">${castNote}</div>`;
+      }
     } else if (type === "heal") {
       effectHtml += castLine("fa-heart",
         `Heals <strong>${esc(damageStr || "—")}</strong>${useSlot && castLevel > spellLevel ? " at " + esc(ordinal(castLevel)) + " level" : ""}`);
@@ -1430,7 +1792,16 @@
       effectHtml += castLine("fa-burst",
         `Deals <strong>${esc(damageStr || "—")}</strong>${perHit}${useSlot && castLevel > spellLevel ? " at " + esc(ordinal(castLevel)) + " level" : ""}`);
       if (splitDamage) {
-        effectHtml += `<div class="wpn-cast-up">${splitPreviewHtml(splitDamage, damages, targets)}</div>`;
+        const n = (targets ?? []).length;
+        // Editor only for 2+ targets. A kept allocation is reused when it still
+        // sums to this count (level/activity change); otherwise even split.
+        const alloc = n >= 2 && splitDamage.count >= 1
+          ? (allocationValid(keep?.allocation, splitDamage.count, n)
+            ? keep.allocation.slice()
+            : evenAllocation(splitDamage.count, n))
+          : null;
+        effectHtml += `<div class="wpn-cast-up" data-cast-split-preview>${splitPreviewHtml(splitDamage, damages, targets, alloc)}</div>`;
+        if (alloc) effectHtml += allocationEditorHtml(splitDamage, targets, alloc);
       } else {
         effectHtml += `<div class="wpn-cast-up">Damage is rolled automatically at the level cast.</div>`;
       }
@@ -1442,9 +1813,9 @@
     // Some spells add targets or attacks when upcast instead of changing
     // their damage formula (Magic Missile's darts, Scorching Ray's rays). Say
     // so plainly instead of letting an unchanged formula look like a bug.
-    // Split damage spells (Magic Missile) already show their extra darts above
+    // Multi-projectile spells already show their extra darts or rays above
     // and roll them automatically, so they do not need this warning.
-    if (useSlot && castLevel > spellLevel && damageStr && !splitDamage
+    if (useSlot && castLevel > spellLevel && damageStr && !multi
         && damageStr === damageLabels(scaledActivityFor(sp, activity, 0)).join(" + ")) {
       effectHtml += `<div class="wpn-cast-up wpn-cast-warn">The ${type === "heal" ? "healing" : "damage"} roll (${esc(damageStr)}) is the same at ${esc(ordinal(castLevel))} level: this spell's data adds targets or attacks when upcast rather than changing the formula. Roll any extra missiles or rays separately.</div>`;
     }
@@ -1460,23 +1831,152 @@
     };
   }
 
-  function refreshCastDialog(input) {
+  // Activity, slot and scaled damage for the Cast dialog's current selects.
+  function castSelection(root) {
     const state = game.__wpnCastState;
-    if (!state) return;
-    const root = rootOf(input);
-    if (!root) return;
+    if (!state || !root?.querySelector) return null;
     const activityId = root.querySelector('select[name="activity"]')?.value || state.acts[0]?.id || "";
     const activity = state.acts.find((a) => a.id === activityId) ?? state.acts[0];
-    if (!activity) return;
+    if (!activity) return null;
     const levelKey = root.querySelector('select[name="level"]')?.value || null;
     const slotOpt = state.slotInfo.options.find((o) => o.key === levelKey)
       ?? state.slotInfo.options.find((o) => o.value > 0)
       ?? state.slotInfo.options[0] ?? null;
+    const spellLevel = Number(state.spell.system?.level) || 0;
+    const useSlot = !!(slotOpt && activity.requiresSpellSlot);
+    const scaling = useSlot ? Math.max(0, slotOpt.level - spellLevel) : 0;
+    const castLevel = useSlot ? slotOpt.level : spellLevel;
+    const scaled = scaledActivityFor(state.spell, activity, scaling);
+    return {
+      state, activity, slotOpt,
+      multi: multiHitInfo(state.spell, activity, scaling, castLevel),
+      damages: damageLabels(scaled),
+      targets: state.targets ?? []
+    };
+  }
+
+  // Integers currently shown in the allocation inputs, or null when the editor
+  // is absent or a field is mid-edit / unparsable. Index order matches the
+  // dialog's target list.
+  function readAllocationInputs(el) {
+    if (!el?.querySelectorAll) return null;
+    const inputs = el.querySelectorAll("input[data-cast-alloc]");
+    if (!inputs.length) return null;
+    const values = [];
+    for (const input of inputs) {
+      const index = Number(input.getAttribute("data-cast-alloc"));
+      if (!Number.isInteger(index) || index < 0) return null;
+      const raw = String(input.value ?? "").trim();
+      if (raw === "" || !Number.isFinite(Number(raw))) return null;
+      const value = Math.floor(Number(raw));
+      if (value < 0) return null;
+      values[index] = value;
+    }
+    if (values.length !== inputs.length || values.some((v) => !Number.isInteger(v))) return null;
+    return values;
+  }
+
+  // Last allocation written by the editor (always sums to the editor's count).
+  function storedAllocation(editor) {
+    if (!editor) return null;
+    const count = Number(editor.getAttribute("data-cast-alloc-count"));
+    const raw = editor.getAttribute("data-cast-alloc-values");
+    if (!raw) return null;
+    const values = raw.split(",").map((part) => Number(part));
+    return allocationValid(values, count, values.length) ? values : null;
+  }
+
+  // Write an allocation back into the existing editor. Updates input values,
+  // the allocated/count indicator and the split preview in place — never the
+  // whole effect box, so a number input keeps focus and its caret.
+  let paintingAllocation = false;
+  function paintAllocation(root, allocation, focused) {
+    if (paintingAllocation) return;
+    const editor = root.querySelector("[data-cast-alloc-editor]");
+    if (!editor || !Array.isArray(allocation)) return;
+    const count = Number(editor.getAttribute("data-cast-alloc-count"));
+    paintingAllocation = true;
+    try {
+      editor.setAttribute("data-cast-alloc-values", allocation.join(","));
+      for (const input of root.querySelectorAll("input[data-cast-alloc]")) {
+        const index = Number(input.getAttribute("data-cast-alloc"));
+        const value = String(allocation[index] ?? 0);
+        if (input === focused && Number(input.value) === allocation[index]) continue;
+        if (input.value !== value) input.value = value;
+      }
+      const total = editor.querySelector("[data-cast-alloc-total]");
+      if (total) {
+        const sum = allocation.reduce((acc, n) => acc + n, 0);
+        total.textContent = sum + " / " + count;
+      }
+      const preview = root.querySelector("[data-cast-split-preview]");
+      const selected = castSelection(root);
+      if (preview && selected?.multi) {
+        preview.innerHTML = projectilePreviewHtml(selected.multi, selected.damages, selected.targets, allocation);
+      }
+    } finally {
+      paintingAllocation = false;
+    }
+  }
+
+  function castAllocRoot(el) {
+    return el?.closest?.(".wpn-cast") || rootOf(el);
+  }
+
+  function onCastAllocClick(button) {
+    const root = castAllocRoot(button);
+    if (!root) return;
+    const editor = root.querySelector("[data-cast-alloc-editor]");
+    if (!editor) return;
+    const count = Number(editor.getAttribute("data-cast-alloc-count"));
+    const n = root.querySelectorAll("input[data-cast-alloc]").length;
+    if (!Number.isInteger(count) || count < 1 || n < 2) return;
+    if (button.hasAttribute("data-cast-alloc-reset")) {
+      paintAllocation(root, evenAllocation(count, n));
+      return;
+    }
+    const index = Number(button.getAttribute("data-cast-alloc"));
+    const delta = Number(button.getAttribute("data-cast-alloc-step"));
+    if (!Number.isInteger(index) || (delta !== 1 && delta !== -1)) return;
+    const stored = storedAllocation(editor) || readAllocationInputs(root) || evenAllocation(count, n);
+    paintAllocation(root, stepAllocation(stored, index, delta));
+  }
+
+  // `commit` is true for the change event (blur): normalize the field. While
+  // typing, leave the focused input alone when its number already matches so
+  // the caret is not thrown away.
+  function onCastAllocInput(input, commit) {
+    const root = castAllocRoot(input);
+    if (!root) return;
+    const editor = root.querySelector("[data-cast-alloc-editor]");
+    const stored = storedAllocation(editor);
+    const index = Number(input.getAttribute("data-cast-alloc"));
+    if (!stored || !Number.isInteger(index) || index < 0 || index >= stored.length) return;
+    const count = Number(editor.getAttribute("data-cast-alloc-count"));
+    const raw = String(input.value ?? "").trim();
+    const parsed = Number(raw);
+    if (raw === "" || !Number.isFinite(parsed)) {
+      if (commit) input.value = String(stored[index]);
+      return;
+    }
+    const next = applyAllocationValue(stored, index, parsed, count);
+    paintAllocation(root, next, commit ? null : input);
+  }
+
+  function refreshCastDialog(input) {
+    const root = rootOf(input);
+    const selected = castSelection(root);
+    if (!selected) return;
     const keep = {
       rollSaves: root.querySelector('input[name="rollSaves"]')?.checked,
-      rollDamage: root.querySelector('input[name="rollDamage"]')?.checked
+      rollDamage: root.querySelector('input[name="rollDamage"]')?.checked,
+      // Prefer the inputs (what the player sees). A half-typed field falls
+      // back to the last valid allocation, which is then re-checked against
+      // the new projectile count inside castPreview.
+      allocation: readAllocationInputs(root)
+        ?? storedAllocation(root.querySelector("[data-cast-alloc-editor]"))
     };
-    const view = castPreview(state.spell, activity, slotOpt, state.targets, keep);
+    const view = castPreview(selected.state.spell, selected.activity, selected.slotOpt, selected.targets, keep);
     const effectEl = root.querySelector(".wpn-cast-effect");
     const optionsEl = root.querySelector(".wpn-cast-options");
     const levelField = root.querySelector('[data-cast-field="level"]');
@@ -1491,7 +1991,7 @@
     if (targetsEl) targetsEl.innerHTML = view.targetsHtml;
     if (hintEl) hintEl.textContent = view.hint;
     // Refresh the read-only map overlay for the newly chosen activity/level.
-    state.overlay?.update(view.previewAreaActivity);
+    selected.state.overlay?.update(view.previewAreaActivity);
   }
 
   function openCastDialog(content, title) {
@@ -1504,7 +2004,11 @@
         activityId: el.querySelector('select[name="activity"]')?.value || null,
         slotKey: el.querySelector('select[name="level"]')?.value || null,
         rollSaves: el.querySelector('input[name="rollSaves"]')?.checked === true,
-        rollDamage: el.querySelector('input[name="rollDamage"]')?.checked === true
+        rollDamage: el.querySelector('input[name="rollDamage"]')?.checked === true,
+        // Null when the editor is not shown (0/1 target, or not a multi-hit spell).
+        // A half-typed field falls back to the last balanced allocation.
+        allocation: readAllocationInputs(el)
+          ?? storedAllocation(el.querySelector("[data-cast-alloc-editor]"))
       };
     };
     const api = foundry.applications && foundry.applications.api;
@@ -1630,6 +2134,8 @@
 
     game.__wpnCastState = { spell: sp, acts, slotInfo, spellLevel, targets, overlay };
     game.__wpnCastChanged = refreshCastDialog;
+    game.__wpnCastAllocClick = onCastAllocClick;
+    game.__wpnCastAllocInput = onCastAllocInput;
     try {
       const result = await openCastDialog(content, "Cast " + sp.name);
       // DialogV2 resolves a Cancel button to its action string ("cancel")
@@ -1637,6 +2143,8 @@
       return result && typeof result === "object" ? result : null;
     } finally {
       delete game.__wpnCastChanged;
+      delete game.__wpnCastAllocClick;
+      delete game.__wpnCastAllocInput;
       // Tear down the overlay before casting starts (the real placement then
       // opens its own template placement) or before the dialog is dismissed.
       overlay.stop();
@@ -1698,17 +2206,18 @@
   // scaled activity's formula is multiplied by `count` (the number of darts /
   // hits that land on this target) and only this target is recorded on the
   // card, so dnd5e's damage tray applies the roll to that target alone.
-  async function rollLinkedDamageShare(sp, damageActivity, message, descriptor, count) {
+  // `crits` is how many of those hits were critical: their dice are included
+  // twice and their modifiers once. A single non-critical hit still uses
+  // activity.rollDamage, so Magic Missile's one-dart card is unchanged.
+  async function rollLinkedDamageShare(sp, damageActivity, message, descriptor, count, crits = 0, rollMode = "") {
     const targets = descriptor ? [descriptor] : [];
     let rolls;
-    if (count === 1) {
-      rolls = await damageActivity.rollDamage(
-        {},
-        { configure: false },
-        { data: { system: { targets, origin: message.id } } }
-      );
+    if (count === 1 && !crits) {
+      const messageConfig = { data: { system: { targets, origin: message.id } } };
+      if (rollMode) messageConfig.rollMode = rollMode;
+      rolls = await damageActivity.rollDamage({}, { configure: false }, messageConfig);
     } else {
-      rolls = await rollMultipliedDamage(sp, damageActivity, message, targets, count);
+      rolls = await rollMultipliedDamage(sp, damageActivity, message, targets, count, crits, rollMode);
     }
     const list = Array.isArray(rolls) ? rolls : rolls ? [rolls] : [];
     if (!list.length) return null;
@@ -1720,21 +2229,30 @@
   // Roll the scaled damage activity with every formula part multiplied
   // `count` times, using the same dnd5e damage-roll pipeline as
   // Activity#rollDamage but without the configuration dialog and with a
-  // restricted target list. Older data models without the 5.x/6.x damage
-  // config API fall back to rolling the base formula `count` times.
-  async function rollMultipliedDamage(sp, damageActivity, message, targets, count) {
+  // restricted target list. `crits` of those hits are critical: dice scale by
+  // count + crits, flats by count, and isCritical stays false so DamageRoll
+  // does not double the dice again. Older data models without the 5.x/6.x
+  // damage config API fall back to rolling the base formula repeatedly
+  // (critical rolls pass isCritical when the system supports it).
+  async function rollMultipliedDamage(sp, damageActivity, message, targets, count, crits = 0, rollMode = "") {
     const DamageRoll = CONFIG.Dice?.DamageRoll;
+    const extra = Math.max(0, Math.min(count, Math.floor(Number(crits)) || 0));
+    const shareMessage = (config) => {
+      const messageConfig = {
+        data: { system: { targets, origin: message.id } }
+      };
+      if (rollMode) messageConfig.rollMode = rollMode;
+      return damageActivity.rollDamage(config, { configure: false }, messageConfig);
+    };
     const rollBaseRepeatedly = async () => {
       const out = [];
-      for (let i = 0; i < count; i++) {
-        const rolls = await damageActivity.rollDamage(
-          {},
-          { configure: false },
-          { data: { system: { targets, origin: message.id } } }
-        );
+      const rollOnce = async (config) => {
+        const rolls = await shareMessage(config);
         const list = Array.isArray(rolls) ? rolls : rolls ? [rolls] : [];
         out.push(...list);
-      }
+      };
+      for (let i = 0; i < count - extra; i++) await rollOnce({});
+      for (let i = 0; i < extra; i++) await rollOnce({ isCritical: true });
       return out;
     };
     if (typeof damageActivity.getDamageConfig !== "function" || typeof DamageRoll?.build !== "function") {
@@ -1744,8 +2262,18 @@
       const rollConfig = damageActivity.getDamageConfig({});
       rollConfig.hookNames = [...(rollConfig.hookNames ?? []), "damage"];
       rollConfig.subject = damageActivity;
+      // Crits are already baked into the formula. Leaving isCritical unset
+      // when there are none keeps the Magic Missile path identical; setting it
+      // false when there are some stops DamageRoll from doubling again, even
+      // if a critical hotkey is held (??= will not overwrite false).
+      if (extra) rollConfig.isCritical = false;
       for (const rollCfg of rollConfig.rolls ?? []) {
-        rollCfg.parts = (rollCfg.parts ?? []).map((part) => multiplyDamagePart(part, count));
+        rollCfg.parts = (rollCfg.parts ?? []).map((part) => multiplyDamagePartForHits(part, count, extra));
+        if (extra) {
+          rollCfg.options ??= {};
+          rollCfg.options.isCritical = false;
+          if (rollCfg.data?.roll) rollCfg.data.roll.isCritical = false;
+        }
       }
       const dialogConfig = {
         configure: false,
@@ -1763,6 +2291,7 @@
       };
       const messageConfig = {
         create: true,
+        ...(rollMode ? { rollMode } : {}),
         data: {
           flavor: `${damageActivity.item?.name ?? sp.name} - ${damageActivity.damageFlavor ?? "Damage Roll"}`,
           speaker: ChatMessage.getSpeaker({ actor: damageActivity.actor ?? sp.actor }),
@@ -1787,13 +2316,17 @@
 
   // Multi-hit damage spell (Magic Missile): split the projectiles across the
   // targets recorded on the usage card and roll each target's share on its own
-  // damage card, linked to the usage card as origin.
-  async function rollSplitDamage(sp, activity, message, scaling, multi) {
+  // damage card, linked to the usage card as origin. `allocation` is the
+  // index-aligned choice from the Cast dialog (same order as game.user.targets,
+  // which is the order dnd5e records on the usage card). A missing or invalid
+  // allocation (wrong length or sum) falls back to an even split; a zero share
+  // gets no card.
+  async function rollSplitDamage(sp, activity, message, scaling, multi, allocation) {
     let damageActivity = null;
     try { damageActivity = message.getAssociatedActivity?.({ scaled: true }) ?? null; } catch { /* ignore */ }
     if (!damageActivity) damageActivity = scaledActivityFor(sp, activity, scaling);
     if (!damageLabels(damageActivity).length || typeof damageActivity.rollDamage !== "function") return null;
-    const shares = splitAcrossTargets(multi.count, message.system?.targets ?? []);
+    const shares = splitAcrossTargets(multi.count, message.system?.targets ?? [], allocation);
     const results = [];
     for (const { target, count } of shares) {
       if (count <= 0) continue;
@@ -2038,6 +2571,391 @@
     }
   }
 
+  /* ------------------------ multi-projectile attacks ---------------------- */
+
+  // Drop the usage card's Attack and Damage buttons so a multi-projectile
+  // cast cannot also fire one system attack or an un-multiplied damage roll.
+  // Consume, refund and place-template buttons stay.
+  function withoutRollButtons(buttons) {
+    return buttons.filter((button) => {
+      const action = typeof button?.action === "string" ? button.action : "";
+      return action !== "rollAttack" && action !== "rollDamage";
+    });
+  }
+
+  function stripConfiguredButtons(messageConfig) {
+    const data = messageConfig?.data;
+    if (!data) return;
+    if (Array.isArray(data.system?.buttons)) {
+      data.system.buttons = withoutRollButtons(data.system.buttons);
+      return;
+    }
+    if (Array.isArray(data["system.buttons"])) {
+      data["system.buttons"] = withoutRollButtons(data["system.buttons"]);
+    }
+  }
+
+  async function stripUsageAttackButtons(message) {
+    const raw = message?.system?.buttons;
+    if (!raw) return;
+    let buttons;
+    try { buttons = Array.isArray(raw) ? raw.slice() : Array.from(raw); }
+    catch { return; }
+    if (!buttons.some((b) => b?.action === "rollAttack" || b?.action === "rollDamage")) return;
+    const next = withoutRollButtons(buttons).map((button) => {
+      if (typeof button?.toObject === "function") {
+        try { return button.toObject(); } catch { /* keep the instance */ }
+      }
+      return button;
+    });
+    try {
+      await message.update({ "system.buttons": next });
+    } catch (err) {
+      console.warn("cast-spell | could not remove the attack buttons:", err);
+    }
+  }
+
+  // Kept d20 plus every rolled d20, so advantage / disadvantage can show the
+  // dropped die. Mirrors the weapon macro's d20Result.
+  function spellD20Result(roll) {
+    const die = roll?.dice?.[0];
+    const dice = (die?.results ?? []).map((r) => ({
+      result: Number(r.result) || 0,
+      kept: r.active !== false && r.discarded !== true
+    }));
+    const kept = dice.find((d) => d.kept) ?? dice[0] ?? null;
+    return { d20: kept ? kept.result : Number(die?.total) || 0, dice };
+  }
+
+  // One projectile against one target (or no target). A natural 20 always
+  // crits; a natural 1 always misses. No AC is unresolved: it still counts as
+  // a hit for damage, but the card says "No AC" instead of "Hit".
+  function spellAttackResult(activity, target, roll) {
+    const { d20, dice } = spellD20Result(roll);
+    const total = Number(roll?.total);
+    const safeTotal = Number.isFinite(total) ? total : 0;
+    const threshold = Number(activity?.criticalThreshold);
+    const critAt = Number.isFinite(threshold) && threshold > 0 ? threshold : 20;
+    const fumble = d20 === 1;
+    const crit = !fumble && (d20 === 20 || d20 >= critAt);
+    // null AC (total cover, or not recorded) is not 0 — Number(null) is 0.
+    const rawAc = target?.ac;
+    const hasAC = target != null && rawAc != null && rawAc !== "" && Number.isFinite(Number(rawAc));
+    const ac = hasAC ? Number(rawAc) : NaN;
+    const hit = crit || (!fumble && (!hasAC || safeTotal >= ac));
+    const mode = roll?.hasAdvantage ? "adv" : roll?.hasDisadvantage ? "dis" : "";
+    let verdict = "No AC";
+    let state = "";
+    if (crit) { verdict = "Crit"; state = "crit"; }
+    else if (fumble || (hasAC && !hit)) { verdict = "Miss"; state = "miss"; }
+    else if (hasAC && hit) { verdict = "Hit"; state = "hit"; }
+    return {
+      roll, d20, dice, total: safeTotal, bonus: safeTotal - d20, hasAC,
+      ac: hasAC ? ac : null, crit, fumble, hit, mode, verdict, state, target: target ?? null
+    };
+  }
+
+  function attackSummaryText(results) {
+    const crits = results.filter((r) => r.crit).length;
+    const hits = results.filter((r) => r.hit && r.hasAC && !r.crit).length;
+    const unresolved = results.filter((r) => r.hit && !r.hasAC && !r.crit).length;
+    const misses = results.filter((r) => !r.hit).length;
+    if (!crits && !hits && !unresolved) return "All miss";
+    const parts = [];
+    if (crits) parts.push(crits + " crit" + (crits === 1 ? "" : "s"));
+    if (hits) parts.push(hits + " hit" + (hits === 1 ? "" : "s"));
+    if (unresolved) parts.push(unresolved === 1 ? "No AC" : unresolved + " No AC");
+    if (misses) parts.push(misses + " miss" + (misses === 1 ? "" : "es"));
+    return parts.join(" · ");
+  }
+
+  // The system's Attack Roll dialog, once. create:false keeps it from posting
+  // its own card; the chosen visibility is on the message config the dialog
+  // mutates. null means the player cancelled.
+  async function prepareSpellAttackRoll(activity) {
+    let messageConfig = null;
+    const hookId = Hooks.on("dnd5e.preRollAttack", (config, dialog, message) => {
+      messageConfig = message;
+    });
+    let rolls;
+    try {
+      rolls = await activity.rollAttack({}, {}, { create: false });
+    } finally {
+      try { Hooks.off("dnd5e.preRollAttack", hookId); } catch { /* ignore */ }
+    }
+    if (!rolls?.length) return null;
+    return { template: rolls[0], chatMode: messageConfig?.rollMode || "" };
+  }
+
+  // The dialog already evaluated the first roll. Later projectiles re-roll a
+  // clone with the same formula, advantage mode and situational bonus.
+  async function rollProjectile(template, index) {
+    if (index === 0) return template;
+    let roll = null;
+    try { roll = typeof template.clone === "function" ? template.clone() : null; }
+    catch { roll = null; }
+    if (!roll) {
+      const RollClass = template.constructor || Roll;
+      const copy = foundry.utils?.deepClone
+        ? (v) => foundry.utils.deepClone(v ?? {})
+        : (v) => v ?? {};
+      roll = new RollClass(template.formula, copy(template.data), copy(template.options));
+    }
+    await roll.evaluate();
+    return roll;
+  }
+
+  function spellChatData(base, mode = "") {
+    if (typeof ChatMessage.applyMode === "function") {
+      return mode ? ChatMessage.applyMode(base, mode) : ChatMessage.applyMode(base);
+    }
+    if (typeof ChatMessage.applyRollMode !== "function") return base;
+    const legacy = {
+      public: "publicroll", publicroll: "publicroll",
+      gm: "gmroll", gmroll: "gmroll",
+      blind: "blindroll", blindroll: "blindroll",
+      self: "selfroll", selfroll: "selfroll"
+    };
+    let chosen = mode;
+    if (!chosen) {
+      try { chosen = game.settings.get("core", "rollMode") || "publicroll"; }
+      catch { chosen = "publicroll"; }
+    }
+    return ChatMessage.applyRollMode(base, legacy[chosen] ?? "publicroll");
+  }
+
+  function signedBonus(n) {
+    const v = Number(n);
+    if (!Number.isFinite(v)) return "+0";
+    const rounded = Math.round(v * 100) / 100;
+    return (rounded >= 0 ? "+" : "-") + Math.abs(rounded);
+  }
+
+  // One combined attack card. AC is included only when the caster is a GM:
+  // the HTML is what every viewer of the message sees, so a player card must
+  // not reveal it.
+  function spellAttackCardHtml(sp, multi, results) {
+    const colors = { hit: "#1a7f37", miss: "#b42318", crit: "#94660d", accent: "#7a5c2e" };
+    const accentOf = (state) => colors[state] || colors.accent;
+    const summary = attackSummaryText(results);
+    const summaryState = results.some((r) => r.crit) ? "crit"
+      : results.some((r) => r.hit && r.hasAC) ? "hit"
+        : results.every((r) => !r.hit) ? "miss"
+          : "";
+    const accent = summaryState ? accentOf(summaryState) : colors.accent;
+    const showAC = game.user?.isGM === true;
+    const mode = results.find((r) => r.mode)?.mode || "";
+    const modeNote = mode === "adv" ? " · Advantage" : mode === "dis" ? " · Disadvantage" : "";
+    const countLabel = multi.count + " " + (multi.count === 1 ? multi.noun : multi.plural);
+    const chip = "white-space:nowrap;padding:0 5px;border-radius:3px;background:rgba(127,127,127,.16)";
+
+    const dieChip = (result) => {
+      const dice = Array.isArray(result.dice) ? result.dice : [];
+      if ((result.mode === "adv" || result.mode === "dis") && dice.length > 1) {
+        const kept = dice.filter((d) => d.kept).map((d) => d.result).join(", ");
+        const dropped = dice.filter((d) => !d.kept).map((d) => d.result).join(", ");
+        const label = result.mode === "adv" ? "Adv" : "Dis";
+        const tip = (result.mode === "adv" ? "Advantage" : "Disadvantage")
+          + ": kept " + kept + ", dropped " + dropped;
+        const values = dice.map((d) => {
+          const style = d.kept ? "font-weight:700" : "opacity:.5;text-decoration:line-through";
+          return `<span style="${style}">${d.result}</span>`;
+        }).join(" / ");
+        return `<span style="${chip}" title="${esc(tip)}" aria-label="${esc(tip)}">${label} d20 ${values}</span>`;
+      }
+      return `<span style="${chip}">d20 ${result.d20}</span>`;
+    };
+
+    const rows = results.map((result) => {
+      const name = esc(result.target?.name || "No target");
+      const rowAccent = result.state ? accentOf(result.state) : "rgba(127,127,127,.7)";
+      const filled = !!result.state;
+      const ac = showAC && result.hasAC
+        ? `<span style="white-space:nowrap">vs AC ${result.ac}</span>`
+        : "";
+      return `<div style="display:flex;align-items:center;gap:8px;padding:4px 6px;border-radius:4px;background:rgba(127,127,127,.1);border-left:3px solid ${rowAccent}">`
+        + `<span style="flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:1px">`
+        + `<span style="font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${name}">${name}</span>`
+        + `<span style="display:flex;flex-wrap:wrap;align-items:baseline;gap:5px;font-size:.8em;opacity:.85">`
+        + dieChip(result)
+        + `<span style="white-space:nowrap" title="${esc(result.roll?.formula || "")}">${signedBonus(result.bonus)}</span>`
+        + ac
+        + `</span></span>`
+        + `<span style="font-size:1.15em;font-weight:700;line-height:1;color:${rowAccent}">${result.total}</span>`
+        + `<span style="flex:0 0 auto;padding:1px 7px;border-radius:999px;font-size:.72em;font-weight:700;letter-spacing:.04em;text-transform:uppercase;background:${filled ? rowAccent : "rgba(127,127,127,.16)"};color:${filled ? "#fff" : "inherit"}">${esc(result.verdict)}</span>`
+        + `</div>`;
+    }).join("");
+
+    const summaryFilled = summaryState !== "";
+    return `<div style="position:relative;padding:8px 10px 9px;border:1px solid rgba(127,127,127,.35);border-left:4px solid ${accent};border-radius:6px;background:rgba(127,127,127,.12);line-height:1.35;color:inherit">`
+      + `<div style="display:flex;align-items:center;gap:8px">`
+      + `<img src="${esc(sp.img || "icons/svg/daze.svg")}" alt="" style="width:28px;height:28px;flex:0 0 28px;object-fit:cover;margin:0;border:1px solid rgba(127,127,127,.4);border-radius:4px">`
+      + `<div style="flex:1 1 auto;min-width:0;display:flex;flex-direction:column">`
+      + `<strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(sp.name)}">${esc(sp.name)}</strong>`
+      + `<span style="font-size:.82em;opacity:.72">${esc(countLabel)}${modeNote}</span>`
+      + `</div>`
+      + `<span style="flex:0 0 auto;padding:1px 8px;border-radius:999px;font-size:.72em;font-weight:700;letter-spacing:.04em;text-transform:uppercase;background:${summaryFilled ? accent : "rgba(127,127,127,.16)"};color:${summaryFilled ? "#fff" : accent}">${esc(summary)}</span>`
+      + `</div>`
+      + `<div style="display:flex;flex-direction:column;gap:4px;margin-top:6px">${rows}</div>`
+      + `</div>`;
+  }
+
+  function multiAttackNotice(sp, scaling, multi, results, shares, damageFailed) {
+    const spellLevel = Number(sp.system?.level) || 0;
+    const castLevel = spellLevel + Math.max(0, Number(scaling) || 0);
+    const levelNote = castLevel > 0 ? " (" + ordinal(castLevel) + " level)" : "";
+    const hits = results.filter((r) => r.hit).length;
+    const crits = results.filter((r) => r.crit).length;
+    const misses = results.length - hits;
+    const head = multi.count + " " + (multi.count === 1 ? multi.noun : multi.plural);
+    let outcome = hits
+      ? hits + " hit" + (hits === 1 ? "" : "s") + (crits ? " (" + crits + " crit" + (crits === 1 ? "" : "s") + ")" : "")
+      : "no hits";
+    if (misses) outcome += ", " + misses + " miss" + (misses === 1 ? "" : "es");
+    let damage = "no damage";
+    if (shares.length) {
+      damage = shares.map((share) => {
+        const who = share.name ? esc(share.name) + " " : "";
+        return who + share.total + " (" + esc(share.formula) + ")";
+      }).join(" · ");
+    } else if (hits && damageFailed) {
+      damage = "damage could not be rolled";
+    }
+    ui.notifications.info(esc(sp.name) + levelNote + ": " + head + " — " + outcome + " — " + damage);
+  }
+
+  // Scorching Ray / Eldritch Blast: one configured attack dialog, then one
+  // independent d20 per projectile, one summary card, and a native damage
+  // card per target that was hit. Cancelling the dialog posts nothing else.
+  async function resolveMultiAttackSpell(sp, activity, message, scaling, multi, allocation) {
+    let attackActivity = null;
+    try { attackActivity = message.getAssociatedActivity?.({ scaled: true }) ?? null; }
+    catch { attackActivity = null; }
+    if (!attackActivity) attackActivity = scaledActivityFor(sp, activity, scaling);
+    if (!attackActivity || typeof attackActivity.rollAttack !== "function") {
+      console.error("cast-spell | no scaled attack activity for " + sp.name);
+      ui.notifications.error("Could not roll " + esc(sp.name) + " - see the console.");
+      return { error: true };
+    }
+
+    let descriptors = [];
+    try {
+      const raw = message.system?.targets;
+      if (Array.isArray(raw)) descriptors = raw;
+      else if (raw && typeof raw !== "string") descriptors = Array.from(raw);
+    } catch { descriptors = []; }
+    const rays = [];
+    for (const share of splitAcrossTargets(multi.count, descriptors, allocation)) {
+      for (let i = 0; i < share.count; i++) rays.push(share.target ?? null);
+    }
+    if (!rays.length) {
+      console.error("cast-spell | " + sp.name + " had no projectiles to roll");
+      ui.notifications.error("Could not roll " + esc(sp.name) + " - see the console.");
+      return { error: true };
+    }
+
+    let prepared;
+    try {
+      prepared = await prepareSpellAttackRoll(attackActivity);
+    } catch (err) {
+      console.error("cast-spell | attack dialog failed for " + sp.name + ":", err);
+      ui.notifications.error("Could not roll " + esc(sp.name) + " - see the console.");
+      return { error: true };
+    }
+    if (!prepared) return { cancelled: true };
+
+    const results = [];
+    try {
+      for (let i = 0; i < rays.length; i++) {
+        const roll = await rollProjectile(prepared.template, i);
+        results.push(spellAttackResult(attackActivity, rays[i], roll));
+      }
+    } catch (err) {
+      console.error("cast-spell | attack roll failed for " + sp.name + ":", err);
+      ui.notifications.error("Could not roll " + esc(sp.name) + " - see the console.");
+      return { error: true };
+    }
+
+    try {
+      const speaker = ChatMessage.getSpeaker({ actor: sp.actor });
+      await ChatMessage.create(spellChatData({
+        speaker,
+        content: spellAttackCardHtml(sp, multi, results),
+        rolls: results.map((r) => r.roll).filter(Boolean)
+      }, prepared.chatMode));
+    } catch (err) {
+      console.error("cast-spell | could not post the attack card for " + sp.name + ":", err);
+      ui.notifications.error("Could not post the attack card for " + esc(sp.name) + " - see the console.");
+    }
+
+    const groups = [];
+    if (!rays.length || rays.every((target) => !target)) {
+      const landed = results.filter((r) => r.hit);
+      if (landed.length) {
+        groups.push({
+          target: null,
+          hits: landed.length,
+          crits: landed.filter((r) => r.crit).length
+        });
+      }
+    } else {
+      const byKey = new Map();
+      rays.forEach((target, index) => {
+        if (!target) return;
+        const key = target.token || target.actor || ("i" + index);
+        let group = byKey.get(key);
+        if (!group) {
+          group = { target, hits: 0, crits: 0 };
+          byKey.set(key, group);
+          groups.push(group);
+        }
+        if (!results[index]?.hit) return;
+        group.hits += 1;
+        if (results[index].crit) group.crits += 1;
+      });
+    }
+
+    const shares = [];
+    let damageFailed = false;
+    for (const group of groups) {
+      if (group.hits <= 0) continue;
+      try {
+        const rolled = await rollLinkedDamageShare(
+          sp, attackActivity, message, group.target, group.hits, group.crits, prepared.chatMode
+        );
+        if (!rolled) { damageFailed = true; continue; }
+        shares.push({
+          name: group.target?.name ?? null,
+          hits: group.hits,
+          crits: group.crits,
+          ...rolled
+        });
+      } catch (err) {
+        damageFailed = true;
+        console.error("cast-spell | damage roll failed for " + (group.target?.name ?? sp.name) + ":", err);
+      }
+    }
+    if (damageFailed) {
+      ui.notifications.error("Could not roll damage for " + esc(sp.name) + " - see the console.");
+    }
+    try {
+      multiAttackNotice(sp, scaling, multi, results, shares, damageFailed);
+    } catch (err) {
+      console.error("cast-spell | could not notify for " + sp.name + ":", err);
+    }
+    const hits = results.filter((r) => r.hit).length;
+    return {
+      cancelled: false,
+      count: multi.count,
+      noun: multi.noun,
+      plural: multi.plural,
+      hits,
+      crits: results.filter((r) => r.crit).length,
+      misses: results.length - hits,
+      shares
+    };
+  }
+
   async function castChosenSpell(sp, choice) {
     const acts = activitiesOf(sp);
     if (!acts.length) return legacyCast(sp);
@@ -2057,6 +2975,10 @@
     const scaled = scaledActivityFor(sp, activity, scaling);
     const area = areaInfo(scaled);
     const multi = multiHitInfo(sp, activity, scaling, castLevel);
+    // Attack spells that fire several projectiles, and only when this dnd5e
+    // can configure an attack roll and link damage back to the usage card.
+    // Otherwise the system's single attack dialog is left alone.
+    const multiAttack = !!(multi?.kind === "attack" && multiAttackSupported(scaled));
 
     // dnd5e lets these casts through without asking; check with the player first.
     const warnings = [];
@@ -2103,9 +3025,10 @@
     }
     // Damage and healing activities normally pop the system's roll dialog
     // after the usage card. We roll the scaled damage/healing ourselves
-    // without that extra confirmation (attack rolls keep their dialog).
+    // without that extra confirmation. Single attack spells keep the system's
+    // attack dialog; multi-projectile attacks roll each projectile here.
     const autoFollowUp = activity.type === "damage" || activity.type === "heal";
-    if (autoFollowUp) usage.subsequentActions = false;
+    if (autoFollowUp || multiAttack) usage.subsequentActions = false;
 
     if (!direct) {
       // Utility, summon, check, etc.: the system's own usage dialog covers any
@@ -2121,10 +3044,22 @@
     }
 
     let results;
+    let stripHook = null;
+    let stripHooked = false;
     try {
       // configure:false skips the system usage dialog: the cast level was
       // chosen in our dialog, and the complete usage config is passed above.
       // The usage card records the creatures caught in the area as targets.
+      // Multi-attack casts strip Attack / Damage from that card as it is built
+      // so the player cannot also roll one system attack.
+      if (multiAttack && typeof Hooks?.on === "function") {
+        stripHook = Hooks.on("dnd5e.preCreateUsageMessage", (used, messageConfig) => {
+          if (used && activity && used !== activity && used.id && used.id !== activity.id) return;
+          try { stripConfiguredButtons(messageConfig); }
+          catch (err) { console.debug("cast-spell | could not strip the usage card buttons:", err); }
+        });
+        stripHooked = true;
+      }
       const messageConfig = caughtDescriptors
         ? { data: { system: { targets: caughtDescriptors } } }
         : {};
@@ -2133,13 +3068,25 @@
       console.error(err);
       ui.notifications.error("Could not cast " + sp.name + " - see the console.");
       return;
+    } finally {
+      if (stripHooked) {
+        try { Hooks.off("dnd5e.preCreateUsageMessage", stripHook); } catch { /* ignore */ }
+      }
     }
 
     const message = results?.message;
     if (!message || !message.id) return;
     if (caughtDescriptors) await syncUsageTargets(message, caughtDescriptors);
 
-    if (activity.type === "save") {
+    if (multiAttack) {
+      try {
+        await stripUsageAttackButtons(message);
+        await resolveMultiAttackSpell(sp, activity, message, scaling, multi, choice?.allocation);
+      } catch (err) {
+        console.error("cast-spell | multi-attack failed for " + sp.name + ":", err);
+        ui.notifications.error("Could not roll " + sp.name + " - see the console.");
+      }
+    } else if (activity.type === "save") {
       await resolveSaveSpell(sp, activity, message, {
         scaling,
         castLevel,
@@ -2150,10 +3097,10 @@
     } else if (autoFollowUp) {
       try {
         const levelNote = useSlot && castLevel !== spellLevel ? " (" + ordinal(castLevel) + " level)" : "";
-        if (multi) {
+        if (multi?.kind === "damage") {
           // Multi-hit damage spell (Magic Missile): one damage card per target
           // with that target's share of the darts.
-          const split = await rollSplitDamage(sp, activity, message, scaling, multi);
+          const split = await rollSplitDamage(sp, activity, message, scaling, multi, choice?.allocation);
           if (split) {
             const head = split.count + " " + (split.count === 1 ? split.noun : split.plural);
             const parts = split.shares.map((share) => (share.name

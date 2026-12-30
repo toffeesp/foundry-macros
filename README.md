@@ -9,7 +9,7 @@
 | `target-next-clicked-token.js` | Click tokens to target them: one pick, or a multi-target selection |
 | `sf2e-turn-guide.js` | Starfinder 2e: step-by-step turn window (Start → Target → Act → End) |
 | `opportunity-attacks.js` | GM: watch movement and prompt opportunity attacks |
-| `cast-spell.js` | Spell picker, cast-level dialog, area templates with live caught-token preview, target saves and scaled damage |
+| `cast-spell.js` | Spell picker, cast-level dialog, area templates with live caught-token preview, target saves, scaled damage and per-target projectile allocation |
 | `roll-saving-throw.js` | Saving throw for selected tokens with optional DC (pass/fail) |
 | `install-combat-macros.js` | GM: create every macro Combat master links to (generated) |
 | `create-encounter-macro.js` | GM: place NPCs (world actors or compendium) on the map and build an encounter |
@@ -790,27 +790,74 @@ system (4.x+, including the 2024 PHB spells).
     card's own save button can be used afterwards.
 - **Multi-projectile damage spells** (Magic Missile, including older/imported
   copies; 3 darts at 1st level, one more per slot level above):
-  - The darts are split as evenly as possible across the targeted creatures;
-    the first targets take any remainder (3 darts on 2 targets = 2 + 1; 4 darts
-    on 3 targets = 2 + 1 + 1). A single target takes every dart, and with no
-    target selected all darts are rolled together as one un-targeted roll
-    (`3d4 + 3`). With fewer darts than targets the last targets get none; the
-    Cast dialog says so.
-  - Each target's share is rolled on its own damage card (`1d4 + 1` for one
-    dart, `2d4 + 2` for two, …), linked to the cast card and recording only
-    that target, so dnd5e's damage tray applies each share once to the right
-    creature instead of the same roll to every target. A notification lists
-    the split and totals, and the GM clicks Apply on each card as usual.
-  - The Cast dialog preview updates with the slot level and target count and
-    shows the exact split before Cast (for example `Nabila Soroka ×2 (2d4 + 2
-    Force), Ghoul ×1 (1d4 + 1 Force)`).
+  - The darts are split across the targeted creatures; by default as evenly as
+    possible with the first targets taking any remainder (3 darts on 2 targets
+    = 2 + 1; 4 darts on 3 targets = 2 + 1 + 1). A single target takes every
+    dart, and with no target selected all darts are rolled together as one
+    un-targeted roll (`3d4 + 3`). With fewer darts than targets the last
+    targets get none; the Cast dialog says so.
+  - With two or more targets the Cast dialog shows a **Darts per target**
+    editor: `−` / `+` buttons and a number field per target, plus **Even
+    split** to return to the default. The total always equals the dart count
+    (moving one projectile takes it from another target; typing a number
+    rebalances the rest), and the split preview updates as you edit. Changing
+    the slot level revalidates the choice against the new dart count, falling
+    back to the even split if it no longer fits.
+  - Each target with darts gets its own damage card (`1d4 + 1` for one dart,
+    `2d4 + 2` for two, …), linked to the cast card and recording only that
+    target, so dnd5e's damage tray applies each share once to the right
+    creature instead of the same roll to every target. Targets with 0 darts
+    get no card. A notification lists the split and totals, and the GM clicks
+    Apply on each card as usual.
+  - The Cast dialog preview updates with the slot level, target count and
+    allocation and shows the exact split before Cast (for example `Nabila
+    Soroka ×3 (3d4 + 3 Force), Ghoul ×0, Skeleton ×1 (1d4 + 1 Force)`).
 - **Attack spells** open the system attack roll dialog at the chosen slot; the
   card's Damage button rolls the damage at the same cast level (Guiding Bolt
-  4th = 7d6). Multi-attack spells such as Scorching Ray and Eldritch Blast use
-  the same system attack flow, one attack roll and Damage button click at a
-  time. **Damage and healing activities** (Magic Missile, Cure Wounds) roll at
-  the chosen slot immediately after the cast card, without the extra roll
-  dialog.
+  4th = 7d6). **Damage and healing activities** (Magic Missile, Cure Wounds)
+  roll at the chosen slot immediately after the cast card, without the extra
+  roll dialog.
+- **Multi-projectile attack spells** (Scorching Ray rays, Eldritch Blast
+  beams):
+  - The projectile count comes from the labelled formula in the 2024 spell
+    description (`[[@item.level + 1]]{Total Rays}`,
+    `[[…]]{Total Beams}`) when present, otherwise from a built-in fallback:
+    Scorching Ray fires 3 rays at 2nd level and one more per slot level above;
+    Eldritch Blast fires 1 beam up to character level 4, 2 at levels 5–10,
+    3 at 11–16 and 4 at 17+.
+  - The Cast dialog shows the count (`2d6 Fire damage per ray · 3 rays`),
+    the split across targets, and for two or more targets the same per-target
+    allocation editor (**Rays per target** / **Beams per target**; even split
+    by default, total always equal to the projectile count). With no targets
+    the attack rolls are made untargeted; with one target every projectile
+    goes at it. The upcast note that says extra rays must be rolled by hand
+    is no longer shown for these spells.
+  - After Cast the system's **Attack Roll** dialog opens once (advantage /
+    normal / disadvantage, situational bonus, roll mode). Every projectile
+    then makes an independent d20 roll with the same configured formula, in
+    target order. One combined attack card lists each projectile's target,
+    d20s (the dropped advantage/disadvantage die is struck through), bonus,
+    total and Hit / Crit / Miss result, with a summary such as `1 crit · 1
+    hit · 1 miss` and `· Advantage` / `· Disadvantage` when relevant. Critical
+    hits are natural 20s or the activity's critical threshold; natural 1s
+    always miss. Target AC is compared when the target records one (the
+    `vs AC …` note is only added when the caster is a GM); an unknown AC is
+    shown as `No AC` and does not stop the hit's damage roll.
+  - Every target with at least one hit gets one native dnd5e damage card
+    automatically, linked to the cast card and recording only that target so
+    the GM's damage tray applies it as usual. Damage is rolled at the cast
+    level and scaled for the hits: each normal hit adds the damage once and
+    each critical hit adds its dice again (Scorching Ray 2d6: 1 normal hit =
+    `2d6`, 1 critical = `4d6`, 1 normal + 1 critical = `6d6`). Targets with no
+    hits get no damage card; if every projectile misses no damage is rolled.
+    With no targets selected the hits are rolled as one untargeted damage
+    card. A notification summarises the rays, hits, criticals and damage.
+  - Cancelling the Attack Roll dialog leaves the cast card (and the spent
+    slot) and posts no attack or damage cards. The cast card for these spells
+    has no Attack or Damage buttons, so a stray single attack or un-multiplied
+    damage roll cannot be fired from it.
+  - On dnd5e versions without the attack-roll / linked-damage APIs these
+    spells keep the system's single attack flow.
 - Asks before casting an unprepared spell or when the chosen level has no slot
   left; casting anyway keeps the chosen level for scaling and does not spend a
   slot.
