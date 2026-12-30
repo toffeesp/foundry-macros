@@ -809,6 +809,11 @@ system (4.x+, including the 2024 PHB spells).
     creature instead of the same roll to every target. Targets with 0 darts
     get no card. A notification lists the split and totals, and the GM clicks
     Apply on each card as usual.
+  - Some imported/older Magic Missile items store the whole volley in one
+    formula (`3d4 + 3` for three darts instead of `1d4 + 1` per dart). When the
+    base-level formula divides evenly by the base dart count the Cast dialog
+    shows the per-dart formula (`1d4 + 1 Force per dart`) and each roll divides
+    it first, so a two-dart share still rolls `2d4 + 2`, never `6d4 + 6`.
   - The Cast dialog preview updates with the slot level, target count and
     allocation and shows the exact split before Cast (for example `Nabila
     Soroka ×3 (3d4 + 3 Force), Ghoul ×0, Skeleton ×1 (1d4 + 1 Force)`).

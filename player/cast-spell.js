@@ -1522,6 +1522,49 @@
     return list.map((target, index) => ({ target, count: counts[index] }));
   }
 
+  // Some spell data keeps all projectiles' damage in one formula: Magic
+  // Missile imported as "3d4 + 3" for three darts instead of "1d4 + 1" per
+  // dart. Divide a simple die formula ("NdM + K") by `divisor`; null when it
+  // is not that shape or the dice or flat bonus do not divide evenly.
+  function divideDamageFormula(formula, divisor) {
+    const d = Math.floor(Number(divisor));
+    if (!Number.isFinite(d) || d < 2) return formula;
+    const match = String(formula).match(/^(\d*)d(\d+)(?:\s*([+-])\s*(\d+))?$/i);
+    if (!match) return null;
+    const dice = match[1] === "" ? 1 : Number(match[1]);
+    const flat = match[4] ? Number(match[4]) : 0;
+    if (dice % d || flat % d) return null;
+    const outFlat = flat / d;
+    return `${dice / d}d${match[2]}${outFlat ? " " + match[3] + " " + outFlat : ""}`;
+  }
+
+  // "3d4 + 3 Force" / 3 -> "1d4 + 1 Force", keeping the damage type suffix.
+  function divideDamageLabel(label, divisor) {
+    const match = String(label).match(/^(\d*)d(\d+)(?:\s*([+-])\s*(\d+))?(.*)$/i);
+    if (!match) return null;
+    const formula = `${match[1] ?? ""}d${match[2]}${match[4] ? " " + match[3] + " " + match[4] : ""}`;
+    const divided = divideDamageFormula(formula, divisor);
+    return divided == null ? null : divided + (match[5] ?? "");
+  }
+
+  // Per-projectile damage of a multi-hit damage spell. Usually the activity's
+  // formula is already one projectile's damage; when the base-level formula
+  // divides evenly by the base projectile count it holds the whole volley
+  // instead ("3d4 + 3" for three darts -> divisor 3, "1d4 + 1" per dart), and
+  // rolls must divide it before multiplying a target's share.
+  function projectileDamageInfo(sp, activity, multi, scaledDamages) {
+    const fallback = { divisor: 1, labels: scaledDamages };
+    if (!multi || multi.kind !== "damage") return fallback;
+    const baseLevel = Number(sp?.system?.level) || 0;
+    const base = multiHitInfo(sp, activity, 0, baseLevel);
+    if (!base || base.kind !== "damage" || base.count < 2) return fallback;
+    const baseLabels = damageLabels(activity);
+    if (!baseLabels.length) return fallback;
+    const labels = baseLabels.map((label) => divideDamageLabel(label, base.count));
+    if (labels.some((label) => label == null)) return fallback;
+    return { divisor: base.count, labels };
+  }
+
   // "1d4 + 1 Force" for two hits -> "2d4 + 2 Force". Formulas that are not a
   // simple dice + flat bonus are shown as "2 × (...)".
   function multiplyDamageLabel(label, count) {
@@ -1786,11 +1829,15 @@
         `Heals <strong>${esc(damageStr || "—")}</strong>${useSlot && castLevel > spellLevel ? " at " + esc(ordinal(castLevel)) + " level" : ""}`);
       effectHtml += `<div class="wpn-cast-up">Healing is rolled automatically at the level cast.</div>`;
     } else if (type === "damage") {
+      const projectile = splitDamage
+        ? projectileDamageInfo(sp, activity, multi, damages)
+        : { divisor: 1, labels: damages };
+      const shownStr = projectile.labels.join(" + ");
       const perHit = splitDamage
         ? ` per ${esc(splitDamage.noun)} · <strong>${splitDamage.count} ${esc(splitDamage.plural)}</strong>`
         : "";
       effectHtml += castLine("fa-burst",
-        `Deals <strong>${esc(damageStr || "—")}</strong>${perHit}${useSlot && castLevel > spellLevel ? " at " + esc(ordinal(castLevel)) + " level" : ""}`);
+        `Deals <strong>${esc(shownStr || "—")}</strong>${perHit}${useSlot && castLevel > spellLevel ? " at " + esc(ordinal(castLevel)) + " level" : ""}`);
       if (splitDamage) {
         const n = (targets ?? []).length;
         // Editor only for 2+ targets. A kept allocation is reused when it still
@@ -1800,7 +1847,7 @@
             ? keep.allocation.slice()
             : evenAllocation(splitDamage.count, n))
           : null;
-        effectHtml += `<div class="wpn-cast-up" data-cast-split-preview>${splitPreviewHtml(splitDamage, damages, targets, alloc)}</div>`;
+        effectHtml += `<div class="wpn-cast-up" data-cast-split-preview>${splitPreviewHtml(splitDamage, projectile.labels, targets, alloc)}</div>`;
         if (alloc) effectHtml += allocationEditorHtml(splitDamage, targets, alloc);
       } else {
         effectHtml += `<div class="wpn-cast-up">Damage is rolled automatically at the level cast.</div>`;
@@ -2209,15 +2256,15 @@
   // `crits` is how many of those hits were critical: their dice are included
   // twice and their modifiers once. A single non-critical hit still uses
   // activity.rollDamage, so Magic Missile's one-dart card is unchanged.
-  async function rollLinkedDamageShare(sp, damageActivity, message, descriptor, count, crits = 0, rollMode = "") {
+  async function rollLinkedDamageShare(sp, damageActivity, message, descriptor, count, crits = 0, rollMode = "", divisor = 1) {
     const targets = descriptor ? [descriptor] : [];
     let rolls;
-    if (count === 1 && !crits) {
+    if (count === 1 && !crits && divisor === 1) {
       const messageConfig = { data: { system: { targets, origin: message.id } } };
       if (rollMode) messageConfig.rollMode = rollMode;
       rolls = await damageActivity.rollDamage({}, { configure: false }, messageConfig);
     } else {
-      rolls = await rollMultipliedDamage(sp, damageActivity, message, targets, count, crits, rollMode);
+      rolls = await rollMultipliedDamage(sp, damageActivity, message, targets, count, crits, rollMode, divisor);
     }
     const list = Array.isArray(rolls) ? rolls : rolls ? [rolls] : [];
     if (!list.length) return null;
@@ -2233,8 +2280,11 @@
   // count + crits, flats by count, and isCritical stays false so DamageRoll
   // does not double the dice again. Older data models without the 5.x/6.x
   // damage config API fall back to rolling the base formula repeatedly
-  // (critical rolls pass isCritical when the system supports it).
-  async function rollMultipliedDamage(sp, damageActivity, message, targets, count, crits = 0, rollMode = "") {
+  // (critical rolls pass isCritical when the system supports it). `divisor` is
+  // the whole-volley divisor from projectileDamageInfo: each part is divided
+  // first ("3d4 + 3" / 3 -> "1d4 + 1") so only a single projectile's formula
+  // is multiplied by `count`.
+  async function rollMultipliedDamage(sp, damageActivity, message, targets, count, crits = 0, rollMode = "", divisor = 1) {
     const DamageRoll = CONFIG.Dice?.DamageRoll;
     const extra = Math.max(0, Math.min(count, Math.floor(Number(crits)) || 0));
     const shareMessage = (config) => {
@@ -2268,7 +2318,10 @@
       // if a critical hotkey is held (??= will not overwrite false).
       if (extra) rollConfig.isCritical = false;
       for (const rollCfg of rollConfig.rolls ?? []) {
-        rollCfg.parts = (rollCfg.parts ?? []).map((part) => multiplyDamagePartForHits(part, count, extra));
+        rollCfg.parts = (rollCfg.parts ?? []).map((part) => {
+          const base = divisor > 1 ? (divideDamageFormula(part, divisor) ?? part) : part;
+          return multiplyDamagePartForHits(base, count, extra);
+        });
         if (extra) {
           rollCfg.options ??= {};
           rollCfg.options.isCritical = false;
@@ -2326,12 +2379,13 @@
     try { damageActivity = message.getAssociatedActivity?.({ scaled: true }) ?? null; } catch { /* ignore */ }
     if (!damageActivity) damageActivity = scaledActivityFor(sp, activity, scaling);
     if (!damageLabels(damageActivity).length || typeof damageActivity.rollDamage !== "function") return null;
+    const { divisor } = projectileDamageInfo(sp, activity, multi, []);
     const shares = splitAcrossTargets(multi.count, message.system?.targets ?? [], allocation);
     const results = [];
     for (const { target, count } of shares) {
       if (count <= 0) continue;
       try {
-        const rolled = await rollLinkedDamageShare(sp, damageActivity, message, target, count);
+        const rolled = await rollLinkedDamageShare(sp, damageActivity, message, target, count, 0, "", divisor);
         if (!rolled) continue;
         results.push({ name: target?.name ?? null, count, ...rolled });
       } catch (err) {
