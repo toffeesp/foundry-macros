@@ -722,9 +722,13 @@ system (4.x+, including the 2024 PHB spells).
     still has a slot. The preview updates live: area of effect, saving throw
     ability and DC, damage/healing **scaled to the chosen slot** (Fireball 8d6
     at 3rd, 10d6 at 5th; Blight 9d8 at 5th; Cure Wounds 4d8 + 3 at 2nd),
-    half/none on a successful save, and the targets. If a leveled spell's
-    formula does not change when upcast (Magic Missile darts), the dialog says
-    so instead of silently rolling the base formula.
+    half/none on a successful save, and the targets. For a spell that fires
+    several projectiles (Magic Missile) the preview also shows how many darts
+    the chosen level creates and how they are split across the targets (`4
+    darts · Nabila Soroka ×2 (2d4 + 2 Force), Ghoul ×1 (1d4 + 1 Force)`). If a
+    leveled spell's formula does not change when upcast and its extra attacks
+    are not split automatically (Scorching Ray rays), the dialog says so
+    instead of silently rolling the base formula.
   - **Targets** currently targeted by the user. For an area spell the dialog
     says that the template placed after Cast sets the targets instead.
   - **Map area preview.** While the dialog is open for an area spell, a
@@ -784,11 +788,29 @@ system (4.x+, including the 2024 PHB spells).
   - For a non-area spell with no targets selected (or an area spell with
     nobody in the area) the saves are skipped and damage is still rolled; the
     card's own save button can be used afterwards.
+- **Multi-projectile damage spells** (Magic Missile, including older/imported
+  copies; 3 darts at 1st level, one more per slot level above):
+  - The darts are split as evenly as possible across the targeted creatures;
+    the first targets take any remainder (3 darts on 2 targets = 2 + 1; 4 darts
+    on 3 targets = 2 + 1 + 1). A single target takes every dart, and with no
+    target selected all darts are rolled together as one un-targeted roll
+    (`3d4 + 3`). With fewer darts than targets the last targets get none; the
+    Cast dialog says so.
+  - Each target's share is rolled on its own damage card (`1d4 + 1` for one
+    dart, `2d4 + 2` for two, …), linked to the cast card and recording only
+    that target, so dnd5e's damage tray applies each share once to the right
+    creature instead of the same roll to every target. A notification lists
+    the split and totals, and the GM clicks Apply on each card as usual.
+  - The Cast dialog preview updates with the slot level and target count and
+    shows the exact split before Cast (for example `Nabila Soroka ×2 (2d4 + 2
+    Force), Ghoul ×1 (1d4 + 1 Force)`).
 - **Attack spells** open the system attack roll dialog at the chosen slot; the
   card's Damage button rolls the damage at the same cast level (Guiding Bolt
-  4th = 7d6). **Damage and healing activities** (Magic Missile, Cure Wounds)
-  roll at the chosen slot immediately after the cast card, without the extra
-  roll dialog.
+  4th = 7d6). Multi-attack spells such as Scorching Ray and Eldritch Blast use
+  the same system attack flow, one attack roll and Damage button click at a
+  time. **Damage and healing activities** (Magic Missile, Cure Wounds) roll at
+  the chosen slot immediately after the cast card, without the extra roll
+  dialog.
 - Asks before casting an unprepared spell or when the chosen level has no slot
   left; casting anyway keeps the chosen level for scaling and does not spend a
   slot.

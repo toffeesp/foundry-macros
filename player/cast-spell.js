@@ -36,6 +36,10 @@
 //     (or none) on a successful one
 //   • Attack spells open the attack roll dialog, then the card's Damage button
 //     rolls the spell's damage at the level it was cast
+//   • Multi-projectile damage spells (Magic Missile) split their darts between
+//     the targeted creatures as evenly as possible (first targets take any
+//     remainder) and roll each target's share on its own linked damage card;
+//     a single target takes every dart. The Cast dialog previews the split
 //   • Asks for confirmation before casting an unprepared spell or a spell with
 //     no slot left at its level or higher
 //   • Works on dnd5e v2 to v6+ (legacy item.use() fallback for old spells)
@@ -1213,6 +1217,128 @@
       : "The spell slot is spent when you click Cast.";
   }
 
+  /* --------------------------- multi-hit spells --------------------------- */
+
+  // Damage spells that fire several projectiles which can be spread over
+  // several targets (Magic Missile's darts), so their damage has to be split
+  // between the targets instead of applying one roll to all of them. The 2024
+  // spell data carries the count as a labelled formula in the description,
+  // e.g. `[[2 + @item.level]]{... darts}`; legacy / imported data has no
+  // formula, so known spells also have a fallback count below.
+  const MULTI_HIT_SPELLS = [
+    { test: /magic missile/i, noun: "dart", count: ({ castLevel }) => 2 + castLevel }
+  ];
+
+  // Labelled inline formula from the spell description whose label mentions
+  // darts, rays or beams: `[[2 + @item.level]]{Level ... darts}`. Returns
+  // { count, noun } or null.
+  function inlineInstanceFormula(sp, rollData) {
+    const desc = String(sp?.system?.description?.value ?? "");
+    if (!desc) return null;
+    const re = /\[\[([^\[\]]+)\]\]\{([^{}]*)\}/g;
+    let match;
+    while ((match = re.exec(desc))) {
+      const formula = match[1].trim();
+      const label = match[2];
+      if (!formula || formula.startsWith("/") || formula.startsWith("lookup ")) continue;
+      const nounMatch = label.match(/darts?|rays?|beams?/i);
+      if (!nounMatch) continue;
+      try {
+        const roll = new Roll(formula, rollData ?? {});
+        roll.evaluateSync();
+        const count = Math.floor(Number(roll.total));
+        if (Number.isFinite(count) && count >= 1) {
+          return { count, noun: nounMatch[0].toLowerCase().replace(/s$/, "") };
+        }
+      } catch (err) {
+        console.debug("cast-spell | could not evaluate the projectile count formula:", err);
+      }
+    }
+    return null;
+  }
+
+  // Number of projectiles a damage spell fires at the chosen level:
+  // { count, noun, plural } or null. Only damage activities without an area
+  // template qualify (an area template decides who is hit; attack spells keep
+  // the system's attack-roll flow).
+  function multiHitInfo(sp, activity, scaling, castLevel) {
+    if (!sp || !activity || activity.type !== "damage") return null;
+    if (activity.target?.template?.type) return null;
+    if (!damageLabels(activity).length) return null;
+    const entry = MULTI_HIT_SPELLS.find((e) => e.test.test(`${sp.system?.identifier ?? ""} ${sp.name ?? ""}`));
+    let scaled = null;
+    try { scaled = sp.scaledClone(scaling); } catch { scaled = null; }
+    const source = scaled ?? sp;
+    let rollData = {};
+    try { rollData = source.getRollData?.() ?? {}; } catch { rollData = {}; }
+    const inline = inlineInstanceFormula(source, rollData);
+    const noun = entry?.noun ?? inline?.noun ?? "hit";
+    let count = inline?.count ?? null;
+    if (entry) count ??= entry.count({ castLevel, scaling });
+    if (!Number.isFinite(count) || count < 1) return null;
+    return { count, noun, plural: count === 1 ? noun : noun + "s" };
+  }
+
+  // Split `count` projectiles as evenly as possible across the targets; the
+  // first targets take any remainder. No targets means one share holding all
+  // of them (rolled together without a target).
+  function splitAcrossTargets(count, targets) {
+    const list = targets ?? [];
+    if (!list.length) return [{ target: null, count }];
+    const base = Math.floor(count / list.length);
+    const extra = count % list.length;
+    return list.map((target, index) => ({ target, count: base + (index < extra ? 1 : 0) }));
+  }
+
+  // "1d4 + 1 Force" for two hits -> "2d4 + 2 Force". Formulas that are not a
+  // simple dice + flat bonus are shown as "2 × (...)".
+  function multiplyDamageLabel(label, count) {
+    if (count === 1) return label;
+    const match = String(label).match(/^(\d*)d(\d+)(?:\s*([+-])\s*(\d+))?(.*)$/i);
+    if (!match) return `${count} × ${label}`;
+    const dice = (match[1] === "" ? 1 : Number(match[1])) * count;
+    const flat = match[4] ? Number(match[4]) * count : 0;
+    return `${dice}d${match[2]}${flat ? (match[3] === "-" ? " - " : " + ") + flat : ""}${match[5] ?? ""}`;
+  }
+
+  // "2d4 + 2" style version of a raw damage formula part. Simple formulas are
+  // scaled by multiplying dice and flat bonuses; anything else is repeated
+  // `count` times as an additive term.
+  function multiplyDamagePart(part, count) {
+    if (count === 1) return part;
+    const match = String(part).match(/^(\d*)d(\d+)(?:\s*([+-])\s*(\d+))?$/i);
+    if (match) {
+      const dice = (match[1] === "" ? 1 : Number(match[1])) * count;
+      const flat = match[4] ? Number(match[4]) * count : 0;
+      return `${dice}d${match[2]}${flat ? (match[3] === "-" ? " - " : " + ") + flat : ""}`;
+    }
+    return Array.from({ length: count }, () => `(${part})`).join(" + ");
+  }
+
+  // Note under the damage line in the Cast dialog: how the projectiles are
+  // split across the currently targeted tokens.
+  function splitPreviewHtml(multi, damages, targets) {
+    const label = damages[0] ?? "damage";
+    const list = targets ?? [];
+    const nameOf = (t) => t?.name || t?.document?.name || "Unnamed";
+    const head = `<strong>${multi.count} ${esc(multi.plural)}</strong>`;
+    if (!list.length) {
+      return `${head} and no targets selected: rolled together as <strong>${esc(multiplyDamageLabel(label, multi.count))}</strong>. Target creatures before Cast to split them between targets.`;
+    }
+    if (list.length === 1) {
+      return `${head} at ${esc(nameOf(list[0]))}: <strong>${esc(multiplyDamageLabel(label, multi.count))}</strong>. Damage is rolled automatically.`;
+    }
+    const shares = splitAcrossTargets(multi.count, list);
+    const parts = shares.map(({ target, count }) => (count > 0
+      ? `${esc(nameOf(target))} ×${count} (${esc(multiplyDamageLabel(label, count))})`
+      : `${esc(nameOf(target))} ×0`));
+    const unused = shares.filter((s) => s.count === 0).length;
+    const note = unused
+      ? ` ${unused === 1 ? "One target gets" : unused + " targets get"} no ${esc(multi.noun)}; target fewer creatures to hit each one.`
+      : "";
+    return `Split across ${list.length} targets: ${parts.join(", ")}.${note} Each target's share is rolled on its own damage card.`;
+  }
+
   // Preview for the selected activity at the selected slot level. Returns the
   // HTML for the effect box and the auto-roll checkboxes, plus whether the
   // activity uses a spell slot.
@@ -1230,6 +1356,7 @@
     const type = activity.type;
     const area = areaInfo(scaled);
     const direct = DIRECT_ACTIVITY_TYPES.has(type);
+    const splitDamage = multiHitInfo(sp, activity, scaling, castLevel);
     // Area templates are placed by this macro for direct activities (save,
     // attack, damage, heal); other activities place them in the system dialog.
     const placeArea = !!area && direct && canPlaceArea();
@@ -1297,9 +1424,16 @@
         `Heals <strong>${esc(damageStr || "—")}</strong>${useSlot && castLevel > spellLevel ? " at " + esc(ordinal(castLevel)) + " level" : ""}`);
       effectHtml += `<div class="wpn-cast-up">Healing is rolled automatically at the level cast.</div>`;
     } else if (type === "damage") {
+      const perHit = splitDamage
+        ? ` per ${esc(splitDamage.noun)} · <strong>${splitDamage.count} ${esc(splitDamage.plural)}</strong>`
+        : "";
       effectHtml += castLine("fa-burst",
-        `Deals <strong>${esc(damageStr || "—")}</strong>${useSlot && castLevel > spellLevel ? " at " + esc(ordinal(castLevel)) + " level" : ""}`);
-      effectHtml += `<div class="wpn-cast-up">Damage is rolled automatically at the level cast.</div>`;
+        `Deals <strong>${esc(damageStr || "—")}</strong>${perHit}${useSlot && castLevel > spellLevel ? " at " + esc(ordinal(castLevel)) + " level" : ""}`);
+      if (splitDamage) {
+        effectHtml += `<div class="wpn-cast-up">${splitPreviewHtml(splitDamage, damages, targets)}</div>`;
+      } else {
+        effectHtml += `<div class="wpn-cast-up">Damage is rolled automatically at the level cast.</div>`;
+      }
     } else {
       effectHtml += castLine("fa-wand-magic-sparkles",
         "No attack roll, saving throw, or damage. The system's casting dialog opens for this activity.");
@@ -1308,7 +1442,9 @@
     // Some spells add targets or attacks when upcast instead of changing
     // their damage formula (Magic Missile's darts, Scorching Ray's rays). Say
     // so plainly instead of letting an unchanged formula look like a bug.
-    if (useSlot && castLevel > spellLevel && damageStr
+    // Split damage spells (Magic Missile) already show their extra darts above
+    // and roll them automatically, so they do not need this warning.
+    if (useSlot && castLevel > spellLevel && damageStr && !splitDamage
         && damageStr === damageLabels(scaledActivityFor(sp, activity, 0)).join(" + ")) {
       effectHtml += `<div class="wpn-cast-up wpn-cast-warn">The ${type === "heal" ? "healing" : "damage"} roll (${esc(damageStr)}) is the same at ${esc(ordinal(castLevel))} level: this spell's data adds targets or attacks when upcast rather than changing the formula. Roll any extra missiles or rays separately.</div>`;
     }
@@ -1556,6 +1692,120 @@
     );
     const roll = Array.isArray(rolls) ? rolls[0] : rolls;
     return roll ? { total: roll.total, formula: roll.formula } : null;
+  }
+
+  // One damage card for a multi-hit spell's share on a single target: the
+  // scaled activity's formula is multiplied by `count` (the number of darts /
+  // hits that land on this target) and only this target is recorded on the
+  // card, so dnd5e's damage tray applies the roll to that target alone.
+  async function rollLinkedDamageShare(sp, damageActivity, message, descriptor, count) {
+    const targets = descriptor ? [descriptor] : [];
+    let rolls;
+    if (count === 1) {
+      rolls = await damageActivity.rollDamage(
+        {},
+        { configure: false },
+        { data: { system: { targets, origin: message.id } } }
+      );
+    } else {
+      rolls = await rollMultipliedDamage(sp, damageActivity, message, targets, count);
+    }
+    const list = Array.isArray(rolls) ? rolls : rolls ? [rolls] : [];
+    if (!list.length) return null;
+    const total = list.reduce((sum, roll) => sum + (Number(roll.total) || 0), 0);
+    const formula = list.map((roll) => roll.formula).join(" + ");
+    return { total, formula };
+  }
+
+  // Roll the scaled damage activity with every formula part multiplied
+  // `count` times, using the same dnd5e damage-roll pipeline as
+  // Activity#rollDamage but without the configuration dialog and with a
+  // restricted target list. Older data models without the 5.x/6.x damage
+  // config API fall back to rolling the base formula `count` times.
+  async function rollMultipliedDamage(sp, damageActivity, message, targets, count) {
+    const DamageRoll = CONFIG.Dice?.DamageRoll;
+    const rollBaseRepeatedly = async () => {
+      const out = [];
+      for (let i = 0; i < count; i++) {
+        const rolls = await damageActivity.rollDamage(
+          {},
+          { configure: false },
+          { data: { system: { targets, origin: message.id } } }
+        );
+        const list = Array.isArray(rolls) ? rolls : rolls ? [rolls] : [];
+        out.push(...list);
+      }
+      return out;
+    };
+    if (typeof damageActivity.getDamageConfig !== "function" || typeof DamageRoll?.build !== "function") {
+      return rollBaseRepeatedly();
+    }
+    try {
+      const rollConfig = damageActivity.getDamageConfig({});
+      rollConfig.hookNames = [...(rollConfig.hookNames ?? []), "damage"];
+      rollConfig.subject = damageActivity;
+      for (const rollCfg of rollConfig.rolls ?? []) {
+        rollCfg.parts = (rollCfg.parts ?? []).map((part) => multiplyDamagePart(part, count));
+      }
+      const dialogConfig = {
+        configure: false,
+        options: {
+          buildConfig: typeof damageActivity._buildDamageConfig === "function"
+            ? damageActivity._buildDamageConfig.bind(damageActivity)
+            : undefined,
+          position: { top: null, left: window.innerWidth - 710 },
+          window: {
+            title: damageActivity.damageFlavor ?? "Damage Roll",
+            subtitle: damageActivity.item?.name,
+            icon: damageActivity.item?.img
+          }
+        }
+      };
+      const messageConfig = {
+        create: true,
+        data: {
+          flavor: `${damageActivity.item?.name ?? sp.name} - ${damageActivity.damageFlavor ?? "Damage Roll"}`,
+          speaker: ChatMessage.getSpeaker({ actor: damageActivity.actor ?? sp.actor }),
+          system: {
+            ...(damageActivity.messageSources ?? {}),
+            targets,
+            origin: message.id
+          },
+          type: "damage"
+        }
+      };
+      const rolls = await DamageRoll.build(rollConfig, dialogConfig, messageConfig);
+      if (!rolls?.length) return [];
+      Hooks.callAll("dnd5e.rollDamage", rolls, { subject: damageActivity });
+      Hooks.callAll("dnd5e.rollDamageV2", rolls, { subject: damageActivity });
+      return rolls;
+    } catch (err) {
+      console.warn("cast-spell | multiplied damage roll failed, rolling the base formula instead:", err);
+      return rollBaseRepeatedly();
+    }
+  }
+
+  // Multi-hit damage spell (Magic Missile): split the projectiles across the
+  // targets recorded on the usage card and roll each target's share on its own
+  // damage card, linked to the usage card as origin.
+  async function rollSplitDamage(sp, activity, message, scaling, multi) {
+    let damageActivity = null;
+    try { damageActivity = message.getAssociatedActivity?.({ scaled: true }) ?? null; } catch { /* ignore */ }
+    if (!damageActivity) damageActivity = scaledActivityFor(sp, activity, scaling);
+    if (!damageLabels(damageActivity).length || typeof damageActivity.rollDamage !== "function") return null;
+    const shares = splitAcrossTargets(multi.count, message.system?.targets ?? []);
+    const results = [];
+    for (const { target, count } of shares) {
+      if (count <= 0) continue;
+      try {
+        const rolled = await rollLinkedDamageShare(sp, damageActivity, message, target, count);
+        if (!rolled) continue;
+        results.push({ name: target?.name ?? null, count, ...rolled });
+      } catch (err) {
+        console.error("cast-spell | damage roll failed for " + (target?.name ?? sp.name) + ":", err);
+      }
+    }
+    return results.length ? { count: multi.count, noun: multi.noun, plural: multi.plural, shares: results } : null;
   }
 
   // Save spell: roll each target's saving throw against the caster's spell DC,
@@ -1806,6 +2056,7 @@
     const direct = DIRECT_ACTIVITY_TYPES.has(activity.type);
     const scaled = scaledActivityFor(sp, activity, scaling);
     const area = areaInfo(scaled);
+    const multi = multiHitInfo(sp, activity, scaling, castLevel);
 
     // dnd5e lets these casts through without asking; check with the player first.
     const warnings = [];
@@ -1898,13 +2149,30 @@
       });
     } else if (autoFollowUp) {
       try {
-        const rolled = await rollLinkedDamage(sp, activity, message, scaling);
-        if (rolled) {
-          ui.notifications.info(
-            sp.name + (useSlot && castLevel !== spellLevel ? " (" + ordinal(castLevel) + " level)" : "")
-            + ": " + rolled.total + (activity.type === "heal" ? " healing" : " damage")
-            + " (" + rolled.formula + ")"
-          );
+        const levelNote = useSlot && castLevel !== spellLevel ? " (" + ordinal(castLevel) + " level)" : "";
+        if (multi) {
+          // Multi-hit damage spell (Magic Missile): one damage card per target
+          // with that target's share of the darts.
+          const split = await rollSplitDamage(sp, activity, message, scaling, multi);
+          if (split) {
+            const head = split.count + " " + (split.count === 1 ? split.noun : split.plural);
+            const parts = split.shares.map((share) => (share.name
+              ? `${share.name} ${share.total} (${share.formula})`
+              : `${share.total} damage (${share.formula})`));
+            const noTargets = split.shares.length === 1 && !split.shares[0].name ? " — no targets selected" : "";
+            ui.notifications.info(`${sp.name}${levelNote}: ${head} — ${parts.join(" · ")}${noTargets}`);
+          } else {
+            ui.notifications.error("Could not roll damage for " + sp.name + " - see the console.");
+          }
+        } else {
+          const rolled = await rollLinkedDamage(sp, activity, message, scaling);
+          if (rolled) {
+            ui.notifications.info(
+              sp.name + levelNote
+              + ": " + rolled.total + (activity.type === "heal" ? " healing" : " damage")
+              + " (" + rolled.formula + ")"
+            );
+          }
         }
       } catch (err) {
         console.error("cast-spell | roll failed for " + sp.name + ":", err);
