@@ -770,6 +770,13 @@ system (4.x+, including the 2024 PHB spells).
     the GM's damage tray applies full / half / no damage per creature from its
     own save result. With nobody caught the saves are skipped, the
     notification says `no creatures in the area`, and damage is still rolled.
+  - Once the cast has resolved (saves and damage rolled, card posted), the
+    placed area is removed from the map for instantaneous spells (Fireball,
+    Burning Hands, Lightning Bolt, Thunderwave, Mass Cure Wounds, …). Area
+    spells that last for a duration (Moonbeam, Web, Entangle, …) keep their
+    template on the map as part of the ongoing effect. Utility spells whose
+    area the system's own usage dialog places (for example Elementalism) are
+    cleaned up the same way when their duration is instantaneous.
   - If the area cannot be placed (no scene open, no `REGION_CREATE`
     permission, or an older dnd5e without `TemplatePlacement`), the dialog says
     so and the cast falls back to the tokens targeted beforehand. Utility
@@ -871,6 +878,10 @@ system (4.x+, including the 2024 PHB spells).
   the current scene and fall back to the selected targets when there is no map.
 - `CFG.autoRollSaves` and `CFG.autoRollDamage` (both default `true`) turn off the
   automatic target saves / damage for save spells.
+- `CFG.removeAreaAfterCast` (default `"instant"`) controls the placed area
+  template: `"instant"` removes it after an instantaneous area spell resolves,
+  `"always"` removes every cast area (including duration spells such as
+  Moonbeam), and `"never"` leaves templates on the map.
 
 ## Saving throws (roll-saving-throw.js)
 

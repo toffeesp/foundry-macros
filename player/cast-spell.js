@@ -27,7 +27,9 @@
 //     cancelling placement does not spend the slot. Every creature caught in
 //     the placed template becomes the target for the saves and damage, and the
 //     usage card records those targets so the damage tray applies each
-//     creature's own save result
+//     creature's own save result. Once the cast has resolved, the placed area
+//     is removed from the map for instantaneous spells (Fireball, Burning
+//     Hands, ...); areas that last for a duration (Moonbeam, Web, ...) stay
 //   • Casting uses the chosen slot level and the system scales the spell to it:
 //     damage and healing roll at that level (e.g. Fireball at 5th = 10d6)
 //   • Save spells: the targets' saving throws are rolled against the caster's
@@ -56,7 +58,8 @@
 
   const CFG = {
     autoRollSaves: true,   // save spells: roll each target's save against the spell DC after casting
-    autoRollDamage: true   // save spells: roll the spell's damage at the slot level used, linked to the card
+    autoRollDamage: true,  // save spells: roll the spell's damage at the slot level used, linked to the card
+    removeAreaAfterCast: "instant" // "instant": remove the placed template when an instantaneous area spell resolves; "always": every area spell; "never": leave it
   };
 
   const esc = (v) => {
@@ -2609,6 +2612,53 @@
     }
   }
 
+  // Whether the chosen activity's area is instantaneous (Fireball, Burning
+  // Hands, ...) rather than an area that lasts for a duration (Moonbeam, Web,
+  // Entangle, ...). An activity can override the spell's own duration.
+  function areaIsInstantaneous(sp, activity) {
+    const actDur = activity?.duration;
+    const dur = actDur?.override === true ? actDur : (sp?.system?.duration ?? actDur);
+    const units = String(dur?.units ?? "").toLowerCase();
+    return units === "inst" || units === "instantaneous";
+  }
+
+  // CFG.removeAreaAfterCast: "instant" (default) removes the placed template
+  // once an instantaneous area spell resolves; "always" removes every placed
+  // template; "never" leaves them on the map.
+  function shouldRemoveCastArea(sp, activity) {
+    const mode = CFG.removeAreaAfterCast ?? "instant";
+    if (mode === false || mode === "never") return false;
+    if (mode === true || mode === "always") return true;
+    return areaIsInstantaneous(sp, activity);
+  }
+
+  // Delete the Region documents created for a cast area (TemplatePlacement
+  // can create more than one for a multi-shape template). Missing or already
+  // deleted Regions are skipped; a permission problem only logs a warning.
+  async function removePlacedRegions(regions) {
+    if (!Array.isArray(regions) || !regions.length) return;
+    const byScene = new Map();
+    for (const region of regions) {
+      const scene = region?.parent ?? canvas?.scene;
+      const id = region?.id;
+      if (!scene || !id) continue;
+      if (!byScene.has(scene)) byScene.set(scene, []);
+      byScene.get(scene).push(id);
+    }
+    for (const [scene, ids] of byScene) {
+      let live = ids;
+      try {
+        if (typeof scene.regions?.get === "function") live = ids.filter((id) => scene.regions.get(id));
+      } catch { /* fall back to the ids we were given */ }
+      if (!live.length) continue;
+      try {
+        await scene.deleteEmbeddedDocuments("Region", live);
+      } catch (err) {
+        console.warn("cast-spell | could not remove the spell area:", err);
+      }
+    }
+  }
+
   // Make sure the usage card records exactly the creatures caught in the area,
   // so the system's damage tray offers them and applies each target's own save
   // outcome. The targets are already passed when the card is created; this is
@@ -3062,7 +3112,9 @@
       }
     }
     const areaPlaced = placed?.status === "placed";
+    const placedRegions = areaPlaced ? placed.regions : [];
     const caughtDescriptors = areaPlaced ? targetDescriptors(placed.tokens) : null;
+    const removeArea = placedRegions.length > 0 && shouldRemoveCastArea(sp, activity);
 
     const usage = {};
     if (useSlot) {
@@ -3088,11 +3140,32 @@
       // Utility, summon, check, etc.: the system's own usage dialog covers any
       // extra configuration; our chosen slot and scaling are already in usage.
       if (typeof activity.use !== "function") return legacyCast(sp);
+      // The system places utility area templates itself, so catch those Region
+      // documents here and clean up an instantaneous area after the use.
+      const systemRegions = [];
+      let templateHook = null;
+      let templateHooked = false;
+      if (typeof Hooks?.on === "function") {
+        templateHook = Hooks.on("dnd5e.postCreateMeasuredTemplate", (usedActivity, regions) => {
+          try {
+            if (usedActivity && usedActivity !== activity && usedActivity.id !== activity.id) return;
+            if (Array.isArray(regions)) systemRegions.push(...regions);
+          } catch { /* ignore */ }
+        });
+        templateHooked = true;
+      }
       try {
         await activity.use(usage, {}, {});
       } catch (err) {
         console.error(err);
         ui.notifications.error("Could not cast " + sp.name + " - see the console.");
+      } finally {
+        if (templateHooked) {
+          try { Hooks.off("dnd5e.postCreateMeasuredTemplate", templateHook); } catch { /* ignore */ }
+        }
+        if (systemRegions.length && shouldRemoveCastArea(sp, activity)) {
+          await removePlacedRegions(systemRegions);
+        }
       }
       return;
     }
@@ -3101,83 +3174,92 @@
     let stripHook = null;
     let stripHooked = false;
     try {
-      // configure:false skips the system usage dialog: the cast level was
-      // chosen in our dialog, and the complete usage config is passed above.
-      // The usage card records the creatures caught in the area as targets.
-      // Multi-attack casts strip Attack / Damage from that card as it is built
-      // so the player cannot also roll one system attack.
-      if (multiAttack && typeof Hooks?.on === "function") {
-        stripHook = Hooks.on("dnd5e.preCreateUsageMessage", (used, messageConfig) => {
-          if (used && activity && used !== activity && used.id && used.id !== activity.id) return;
-          try { stripConfiguredButtons(messageConfig); }
-          catch (err) { console.debug("cast-spell | could not strip the usage card buttons:", err); }
-        });
-        stripHooked = true;
-      }
-      const messageConfig = caughtDescriptors
-        ? { data: { system: { targets: caughtDescriptors } } }
-        : {};
-      results = await activity.use(usage, { configure: false }, messageConfig);
-    } catch (err) {
-      console.error(err);
-      ui.notifications.error("Could not cast " + sp.name + " - see the console.");
-      return;
-    } finally {
-      if (stripHooked) {
-        try { Hooks.off("dnd5e.preCreateUsageMessage", stripHook); } catch { /* ignore */ }
-      }
-    }
-
-    const message = results?.message;
-    if (!message || !message.id) return;
-    if (caughtDescriptors) await syncUsageTargets(message, caughtDescriptors);
-
-    if (multiAttack) {
       try {
-        await stripUsageAttackButtons(message);
-        await resolveMultiAttackSpell(sp, activity, message, scaling, multi, choice?.allocation);
-      } catch (err) {
-        console.error("cast-spell | multi-attack failed for " + sp.name + ":", err);
-        ui.notifications.error("Could not roll " + sp.name + " - see the console.");
-      }
-    } else if (activity.type === "save") {
-      await resolveSaveSpell(sp, activity, message, {
-        scaling,
-        castLevel,
-        area: areaPlaced,
-        rollSaves: choice?.rollSaves === true,
-        rollDamage: choice?.rollDamage === true
-      });
-    } else if (autoFollowUp) {
-      try {
-        const levelNote = useSlot && castLevel !== spellLevel ? " (" + ordinal(castLevel) + " level)" : "";
-        if (multi?.kind === "damage") {
-          // Multi-hit damage spell (Magic Missile): one damage card per target
-          // with that target's share of the darts.
-          const split = await rollSplitDamage(sp, activity, message, scaling, multi, choice?.allocation);
-          if (split) {
-            const head = split.count + " " + (split.count === 1 ? split.noun : split.plural);
-            const parts = split.shares.map((share) => (share.name
-              ? `${share.name} ${share.total} (${share.formula})`
-              : `${share.total} damage (${share.formula})`));
-            const noTargets = split.shares.length === 1 && !split.shares[0].name ? " — no targets selected" : "";
-            ui.notifications.info(`${sp.name}${levelNote}: ${head} — ${parts.join(" · ")}${noTargets}`);
-          } else {
-            ui.notifications.error("Could not roll damage for " + sp.name + " - see the console.");
-          }
-        } else {
-          const rolled = await rollLinkedDamage(sp, activity, message, scaling);
-          if (rolled) {
-            ui.notifications.info(
-              sp.name + levelNote
-              + ": " + rolled.total + (activity.type === "heal" ? " healing" : " damage")
-              + " (" + rolled.formula + ")"
-            );
-          }
+        // configure:false skips the system usage dialog: the cast level was
+        // chosen in our dialog, and the complete usage config is passed above.
+        // The usage card records the creatures caught in the area as targets.
+        // Multi-attack casts strip Attack / Damage from that card as it is built
+        // so the player cannot also roll one system attack.
+        if (multiAttack && typeof Hooks?.on === "function") {
+          stripHook = Hooks.on("dnd5e.preCreateUsageMessage", (used, messageConfig) => {
+            if (used && activity && used !== activity && used.id && used.id !== activity.id) return;
+            try { stripConfiguredButtons(messageConfig); }
+            catch (err) { console.debug("cast-spell | could not strip the usage card buttons:", err); }
+          });
+          stripHooked = true;
         }
+        const messageConfig = caughtDescriptors
+          ? { data: { system: { targets: caughtDescriptors } } }
+          : {};
+        results = await activity.use(usage, { configure: false }, messageConfig);
       } catch (err) {
-        console.error("cast-spell | roll failed for " + sp.name + ":", err);
-        ui.notifications.error("Could not roll " + sp.name + " - see the console.");
+        console.error(err);
+        ui.notifications.error("Could not cast " + sp.name + " - see the console.");
+        return;
+      } finally {
+        if (stripHooked) {
+          try { Hooks.off("dnd5e.preCreateUsageMessage", stripHook); } catch { /* ignore */ }
+        }
+      }
+
+      const message = results?.message;
+      if (!message || !message.id) return;
+      if (caughtDescriptors) await syncUsageTargets(message, caughtDescriptors);
+
+      if (multiAttack) {
+        try {
+          await stripUsageAttackButtons(message);
+          await resolveMultiAttackSpell(sp, activity, message, scaling, multi, choice?.allocation);
+        } catch (err) {
+          console.error("cast-spell | multi-attack failed for " + sp.name + ":", err);
+          ui.notifications.error("Could not roll " + sp.name + " - see the console.");
+        }
+      } else if (activity.type === "save") {
+        await resolveSaveSpell(sp, activity, message, {
+          scaling,
+          castLevel,
+          area: areaPlaced,
+          rollSaves: choice?.rollSaves === true,
+          rollDamage: choice?.rollDamage === true
+        });
+      } else if (autoFollowUp) {
+        try {
+          const levelNote = useSlot && castLevel !== spellLevel ? " (" + ordinal(castLevel) + " level)" : "";
+          if (multi?.kind === "damage") {
+            // Multi-hit damage spell (Magic Missile): one damage card per target
+            // with that target's share of the darts.
+            const split = await rollSplitDamage(sp, activity, message, scaling, multi, choice?.allocation);
+            if (split) {
+              const head = split.count + " " + (split.count === 1 ? split.noun : split.plural);
+              const parts = split.shares.map((share) => (share.name
+                ? `${share.name} ${share.total} (${share.formula})`
+                : `${share.total} damage (${share.formula})`));
+              const noTargets = split.shares.length === 1 && !split.shares[0].name ? " — no targets selected" : "";
+              ui.notifications.info(`${sp.name}${levelNote}: ${head} — ${parts.join(" · ")}${noTargets}`);
+            } else {
+              ui.notifications.error("Could not roll damage for " + sp.name + " - see the console.");
+            }
+          } else {
+            const rolled = await rollLinkedDamage(sp, activity, message, scaling);
+            if (rolled) {
+              ui.notifications.info(
+                sp.name + levelNote
+                + ": " + rolled.total + (activity.type === "heal" ? " healing" : " damage")
+                + " (" + rolled.formula + ")"
+              );
+            }
+          }
+        } catch (err) {
+          console.error("cast-spell | roll failed for " + sp.name + ":", err);
+          ui.notifications.error("Could not roll " + sp.name + " - see the console.");
+        }
+      }
+    } finally {
+      // The area template has served its purpose once the cast is resolved
+      // (saves and damage rolled, card posted). Remove it from the map now.
+      if (removeArea) {
+        try { await removePlacedRegions(placedRegions); }
+        catch (err) { console.warn("cast-spell | could not remove the spell area:", err); }
       }
     }
   }
