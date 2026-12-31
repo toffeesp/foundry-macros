@@ -770,13 +770,19 @@ system (4.x+, including the 2024 PHB spells).
     the GM's damage tray applies full / half / no damage per creature from its
     own save result. With nobody caught the saves are skipped, the
     notification says `no creatures in the area`, and damage is still rolled.
+  - Every placed area records the casting token in `flags.dnd5e.origin`. Area
+    spells that originate from the caster's token — Self-range templates such
+    as Burning Hands, Thunderwave, Lightning Bolt and Detect Magic, and
+    emanation/radius templates — are also attached to that token
+    (`attachment.token`), so they are marked as originating from the character
+    and move with it while they last.
   - Once the cast has resolved (saves and damage rolled, card posted), the
     placed area is removed from the map for instantaneous spells (Fireball,
     Burning Hands, Lightning Bolt, Thunderwave, Mass Cure Wounds, …). Area
     spells that last for a duration (Moonbeam, Web, Entangle, …) keep their
     template on the map as part of the ongoing effect. Utility spells whose
     area the system's own usage dialog places (for example Elementalism) are
-    cleaned up the same way when their duration is instantaneous.
+    marked and cleaned up the same way.
   - If the area cannot be placed (no scene open, no `REGION_CREATE`
     permission, or an older dnd5e without `TemplatePlacement`), the dialog says
     so and the cast falls back to the tokens targeted beforehand. Utility

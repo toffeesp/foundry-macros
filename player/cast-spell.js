@@ -27,7 +27,10 @@
 //     cancelling placement does not spend the slot. Every creature caught in
 //     the placed template becomes the target for the saves and damage, and the
 //     usage card records those targets so the damage tray applies each
-//     creature's own save result. Once the cast has resolved, the placed area
+//     creature's own save result. Every placed area records the casting token
+//     in flags.dnd5e.origin, and areas that originate from the caster's token
+//     (Self range, emanation; Burning Hands, Thunderwave, Lightning Bolt, ...)
+//     are attached to that token. Once the cast has resolved, the placed area
 //     is removed from the map for instantaneous spells (Fireball, Burning
 //     Hands, ...); areas that last for a duration (Moonbeam, Web, ...) stay
 //   • Casting uses the chosen slot level and the system scales the spell to it:
@@ -2597,10 +2600,25 @@
   async function placeAreaTemplate(sp, activity, scaled) {
     const api = templatePlacementApi();
     if (!api) return { status: "error" };
+    const casterToken = casterTokenDocument();
+    const createData = {};
+    const mark = { origin: null, attach: null };
+    if (casterToken?.uuid) {
+      mark.origin = casterToken.uuid;
+      createData.flags = { dnd5e: { origin: casterToken.uuid } };
+      if (casterToken.id && areaOriginatesFromToken(sp, activity)) {
+        mark.attach = casterToken.id;
+        createData.attachment = { token: casterToken.id };
+      }
+    }
     const stopPreview = startAreaPreview(activity);
     try {
-      const regions = await api.fromActivity(scaled);
+      const regions = await api.fromActivity(
+        scaled,
+        (mark.origin || mark.attach) ? { createData } : undefined
+      );
       if (!regions || !regions.length) return { status: "cancelled" };
+      if (mark.origin || mark.attach) await markRegionsFromCasterToken(regions, mark);
       const tokens = tokensInsideRegions(regions, actor);
       return { status: "placed", regions, tokens };
     } catch (err) {
@@ -2609,6 +2627,83 @@
       return { status: "error" };
     } finally {
       stopPreview();
+    }
+  }
+
+  // The token the spell is cast from: the Combat master window's token while
+  // its hint is fresh, otherwise the caster's controlled token, an unlinked
+  // actor's synthetic token, or the actor's active token on this scene.
+  function casterTokenDocument() {
+    if (!actor) return null;
+    const hint = game.__combatMasterActor;
+    if (hint && (Date.now() - (hint.at ?? 0) < 5000)) {
+      let doc = null;
+      if (hint.tokenUuid) {
+        try { doc = fromUuidSync(hint.tokenUuid); } catch { doc = null; }
+      }
+      if (!doc && hint.tokenId) {
+        const obj = canvas?.tokens?.get?.(hint.tokenId) ?? null;
+        doc = obj?.document ?? obj;
+      }
+      if (doc?.documentName === "Token" && (!doc.actor || doc.actor === actor)) return doc;
+    }
+    const controlled = canvas?.tokens?.controlled ?? [];
+    const own = controlled.find((t) => (t.actor === actor) || (t.document?.actor === actor));
+    if (own?.document?.documentName === "Token") return own.document;
+    if (actor.token?.documentName === "Token") return actor.token;
+    try {
+      for (const token of actor.getActiveTokens?.() ?? []) {
+        const doc = token?.document ?? token;
+        if (doc?.documentName === "Token") return doc;
+      }
+    } catch { /* ignore */ }
+    return null;
+  }
+
+  // True when the area starts at the caster's own token rather than at a point
+  // chosen within range: Self-range templates (Burning Hands, Thunderwave,
+  // Lightning Bolt, Detect Magic, ...) and emanation/radius templates.
+  function areaOriginatesFromToken(sp, activity) {
+    const template = activity?.target?.template ?? {};
+    const kind = String(template.type ?? "").toLowerCase();
+    if (kind === "emanation" || kind === "radius") return true;
+    let mapped = "";
+    try { mapped = String(CONFIG.DND5E?.areaTargetTypes?.[template.type]?.template ?? "").toLowerCase(); }
+    catch { mapped = ""; }
+    if (mapped === "emanation") return true;
+    const actRange = activity?.range;
+    const range = actRange?.override === true ? actRange : (sp?.system?.range ?? actRange);
+    return String(range?.units ?? "").toLowerCase() === "self";
+  }
+
+  // Ensure the Region carries the casting token UUID in flags.dnd5e.origin
+  // (dnd5e's own origin flag) and, for areas that originate from the token,
+  // is attached to that token. Only writes when a value is missing or differs.
+  async function markRegionsFromCasterToken(regions, { origin = null, attach = null } = {}) {
+    if (!Array.isArray(regions) || !regions.length) return;
+    for (const region of regions) {
+      if (!region?.id || typeof region.update !== "function") continue;
+      const changes = {};
+      if (origin) {
+        let current = null;
+        try { current = region.getFlag?.("dnd5e", "origin") ?? region.flags?.dnd5e?.origin ?? null; }
+        catch { current = null; }
+        if (current !== origin) changes["flags.dnd5e.origin"] = origin;
+      }
+      if (attach) {
+        let attached = null;
+        try {
+          attached = region.attachment?.token?.id ?? region.attachment?.token
+            ?? region._source?.attachment?.token ?? null;
+        } catch { attached = null; }
+        if (attached !== attach) changes["attachment.token"] = attach;
+      }
+      if (!Object.keys(changes).length) continue;
+      try {
+        await region.update(changes);
+      } catch (err) {
+        console.warn("cast-spell | could not mark the spell area's token origin:", err);
+      }
     }
   }
 
@@ -3163,8 +3258,17 @@
         if (templateHooked) {
           try { Hooks.off("dnd5e.postCreateMeasuredTemplate", templateHook); } catch { /* ignore */ }
         }
-        if (systemRegions.length && shouldRemoveCastArea(sp, activity)) {
-          await removePlacedRegions(systemRegions);
+        if (systemRegions.length) {
+          const token = casterTokenDocument();
+          if (token?.uuid) {
+            await markRegionsFromCasterToken(systemRegions, {
+              origin: token.uuid,
+              attach: (token.id && areaOriginatesFromToken(sp, activity)) ? token.id : null
+            });
+          }
+          if (shouldRemoveCastArea(sp, activity)) {
+            await removePlacedRegions(systemRegions);
+          }
         }
       }
       return;
