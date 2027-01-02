@@ -2,20 +2,20 @@
 
 | File | What it does |
 | --- | --- |
-| `weapon-attack-damage.js` | Weapon buttons → attack roll → damage button → apply to target |
+| `weapon-attack-damage.js` | Weapon buttons → attack roll → damage button → apply to target; **Apply Condition** button on hit cards |
 | `end-turn.js` | End the current turn and advance the combat tracker |
 | `end-combat.js` | GM: end the encounter, reset trackers, clean up the scene |
-| `combat-master.js` | Combat window: actions, movement, and launch tiles for the other macros |
+| `combat-master.js` | Combat window: actions, movement, launch tiles, conditions panel with per-turn notes and turn reminders |
 | `target-next-clicked-token.js` | Click tokens to target them: one pick, or a multi-target selection |
 | `sf2e-turn-guide.js` | Starfinder 2e: step-by-step turn window (Start → Target → Act → End) |
 | `opportunity-attacks.js` | GM: watch movement and prompt opportunity attacks |
-| `cast-spell.js` | Spell picker, cast-level dialog, area templates with live caught-token preview, target saves, scaled damage and per-target projectile allocation |
+| `cast-spell.js` | Spell picker, cast-level dialog, area templates with live caught-token preview, target saves, scaled damage, per-target projectile allocation, applied conditions / effects with per-turn notes |
 | `roll-saving-throw.js` | Saving throw for selected tokens with optional DC (pass/fail) |
 | `install-combat-macros.js` | GM: create every macro Combat master links to (generated) |
 | `create-encounter-macro.js` | GM: place NPCs (world actors or compendium) on the map and build an encounter |
 | `scene-setup.js` | GM: set scene visibility and lighting, place PCs, move players to the scene |
 | `add-selection-to-combat.js` | GM: add every selected token to the encounter |
-| `apply-condition-next-token.js` | GM: pick a condition, then click a token to apply it |
+| `apply-condition-next-token.js` | GM: pick a condition (with an optional per-turn check/save and DC note), then click a token to apply it |
 
 All are script macros: **Macros** tab → *Create Macro* → Type **Script** → paste
 the file → save (optionally drag onto the hotbar).
@@ -161,6 +161,16 @@ macro applies a flat total.
   attack message (its author or a GM), once per attack. On a multi-target card
   it rolls damage for every hit target on that attack. The card is marked
   `wpn-macro.damageRolled`.
+- **Apply Condition** (hit cards): opens the condition picker for the hit
+  targets. Pick a condition and, optionally, a per-turn note (when it repeats:
+  end / start of turn, uses its action, each turn; the saving throw or check;
+  a DC — left blank it uses the attacker's spell save DC). The condition is
+  applied and the note stored on its effect as
+  `flags.world.conditionNote`, so Combat master shows it in the
+  Conditions panel and announces it on that creature's turn. With several hit
+  targets the condition goes to all of them. Targets the clicker cannot edit
+  are sent to the GM as a whispered **Apply** card; the active GM's client
+  applies them automatically, otherwise the GM clicks Apply.
 - Damage is applied by the clicking client, which must have permission to update
   the target actor.
 - **Mixed ownership.** On a multi-target damage card, targets the roller owns are
@@ -562,6 +572,23 @@ classic Dialog on v11. On v12+ close it with the header ✕.
   success or failure mark to set it by hand; **Clear** resets both. Only owners
   and the GM can change them. `CFG.deathSaveTypes` picks the actor types
   (default `["character"]`). The chat summary shows the marks too.
+- **Conditions panel**: active conditions and other applied effects on the
+  window's creature, each with its icon and name. Conditions stored by the
+  condition helpers also show their per-turn note (for example
+  `End of turn · WIS save · DC 14` or `Action · STR (Athletics) check · DC 14`)
+  and their source (the spell or feature that applied them). The panel appears
+  only when the creature has a condition or a noted effect, and updates when
+  effects change.
+- **Turn reminders** (`CFG.conditionReminders`, default `true`): when the turn
+  changes, Combat master announces the ending creature's end-of-turn notes
+  (`Ghoul ends its turn: Paralyzed — End of turn · WIS save · DC 14`) and the
+  new creature's start-of-turn and action / each-turn notes. Only the GM and
+  the creature's owner are told about its conditions, and only while the
+  Combat master window is open on that client.
+- **Features** used from the window apply their configured effects (for example
+  a monster feature that frightens) to the targets recorded on the usage card,
+  with the per-turn note, like Cast Spell does. Attack and save features whose
+  outcome is rolled later on the system card keep the system's own effects tray.
 - Names: players see *Unknown creature* for hidden combatants, Secret-disposition
   tokens, and tokens whose Display Name isn't *Hover* or *Always*. Owners and the
   GM see real names, except in chat posts, where the GM is masked too.
@@ -801,6 +828,35 @@ system (4.x+, including the 2024 PHB spells).
   - For a non-area spell with no targets selected (or an area spell with
     nobody in the area) the saves are skipped and damage is still rolled; the
     card's own save button can be used afterwards.
+- **Conditions / applied effects.** After a spell resolves, the effects
+  configured on its activity (dnd5e's *Applied Effects*, for example Hold
+  Person → Paralyzed, Ray of Sickness → Poisoned, Entangle → Restrained) are
+  applied to the right targets:
+  - attack spells (single-target system flow and multi-projectile spells) apply
+    them to every target that was hit;
+  - save spells apply them to the targets that failed their save; an effect
+    marked *Always Apply* (`onSave`) is also applied to targets that succeeded;
+    targets whose save was not rolled are left alone (the usage card's own
+    effects tray can still apply them);
+  - damage / healing / utility spells apply them to the recorded targets, or to
+    the caster for a self-range spell (works with no targets selected).
+
+  Each applied effect gets a per-turn note when its text asks for a save or
+  check tied to the creature's turn: `[[/save ability=wis]]` at the end of each
+  of its turns → `End of turn · WIS save · DC 14`; `[[/check ability=str
+  skill=ath]]` as an action against your spell save DC → `Action · STR
+  (Athletics) check · DC 14`. The DC comes from the effect's `dc=` value when
+  given (for example `dc=20`), otherwise from the caster's spell save DC. The
+  note is stored on the applied effect as `flags.world.conditionNote`, so
+  Combat master lists it and reminds on the creature's
+  turn. Effects without such text (Poisoned until the end of your next turn)
+  are still applied, just without a note. Re-applying an effect from the same
+  source refreshes the existing effect instead of stacking a duplicate.
+  Targets the caster cannot edit (a player's spell on a monster) are relayed
+  to the GM as a whispered **Apply** card; the active GM's client applies them
+  automatically when the Foundry Macros module is enabled, otherwise the GM
+  clicks Apply. Multi-projectile attack cards also get an **Apply Condition**
+  button (the same picker as weapon cards) for extra conditions and notes.
 - **Multi-projectile damage spells** (Magic Missile, including older/imported
   copies; 3 darts at 1st level, one more per slot level above):
   - The darts are split across the targeted creatures; by default as evenly as
@@ -904,3 +960,51 @@ system (4.x+, including the 2024 PHB spells).
 - Offers a Concentration save when the system supports it (DC 10 unless a DC
   is entered).
 - Cancelled rolls are counted separately.
+
+## Conditions & per-turn notes (shared by the macros)
+
+The Cast Spell, weapon attack, Combat master and Apply Condition macros share
+one condition engine (the same block is pasted into each, so every macro still
+works on its own):
+
+- **Where conditions come from.** Cast Spell applies the spell activity's own
+  configured effects automatically (attack hits, failed saves, utility /
+  damage / healing targets or the caster for a self-range spell). Extra or
+  manual conditions use the picker: the **Apply Condition** button on weapon
+  hit cards and multi-projectile spell attack cards, or the **Apply Condition
+  to Next Token** macro (`GM/apply-condition-next-token.js`, GM only).
+- **Per-turn note.** A note says when a condition asks for a check or save
+  each turn, and against what DC, for example
+  `End of turn · WIS save · DC 14`, `Start of turn · WIS save · DC 14`,
+  `Action · STR (Athletics) check · DC 14` or `Each turn · WIS save · DC 14`.
+  - Auto-inferred from the applied effect's text: dnd5e `[[/save …]]` and
+    `[[/check …]]` enrichers plus timing phrases ("at the end of each of its
+    turns", "at the start of each of its turns", "takes an action to make a …
+    check", "on each of its turns"). The DC is the enricher's numeric `dc=`
+    when present, otherwise the caster's spell save DC (`dc=@attributes.spell
+    .dc` or "your spell save DC"). Works with the 2024 PHB spell effects
+    (Hold Person, Blindness/Deafness, Entangle, Web-like restraint effects,
+    Bestow Curse, Confusion, Fear, Tasha's Hideous Laughter, …).
+  - In a picker, choose when, the save / check and the DC (blank uses the
+    caster's spell save DC when there is one). "No note" applies the condition
+    without one.
+  - Stored on the applied ActiveEffect as `flags.world.conditionNote`:
+    `{ when: "end"|"start"|"action"|"turn"|"special", roll: "save"|"check"|"",
+    ability: "wis", skill: "", dc: 14, source: "Hold Person" }`. The source
+    name is kept in `flags.world.sourceName`.
+- **Applying to creatures you do not own.** A player's cast on a monster
+  cannot update the monster's effects. The client posts a whispered card for
+  the GMs listing each target, condition and note. With the Foundry Macros
+  module enabled, the GM client handles the card automatically as soon as it
+  appears (the module arms the shared hooks at startup); otherwise the GM
+  clicks **Apply** on the card. The Apply button is also there for a retry if
+  something failed.
+- **Combat master** shows the conditions on the window's creature with their
+  notes and reminds the GM / owner when a creature's turn starts or ends. See
+  the Combat master section.
+- **Apply Condition to Next Token** (`GM/apply-condition-next-token.js`): GM
+  only. Pick the condition, optionally a per-turn note (when, check/save, DC),
+  then click a token; Shift-click removes the condition. Exhaustion is handled
+  as a level (`system.attributes.exhaustion`, set or +1, Shift-click lowers by
+  1) and ignores the note fields. Re-running the macro while the dialog is
+  open or the click picker is armed cancels it.

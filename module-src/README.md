@@ -41,10 +41,15 @@ by default, because it overwrites your edits.
 
 ## Macro card buttons
 
-Weapon Attack cards use delegated Roll Damage / GM Apply buttons from
-`player/weapon-attack-damage.js`. The module arms those handlers at startup by
-loading the bundled attack script in arm-only mode, so the buttons work without
-running the macro first in the session.
+Weapon Attack cards use delegated Roll Damage / GM Apply / Apply Condition
+buttons from `player/weapon-attack-damage.js`. The module arms those handlers at
+startup by loading the bundled attack script in arm-only mode, so the buttons
+work without running the macro first in the session.
+
+The same arm-only run installs the shared condition hooks on every client: the
+condition picker for card **Apply Condition** buttons and the GM-side handler
+that automatically applies whispered *pending conditions* cards (conditions a
+player's spell or card applied to a creature the player does not own).
 
 ## Permissions
 
